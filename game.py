@@ -1,0 +1,1287 @@
+"""
+Завод (Factory) — первая локация Escape from Tarkov 2D.
+
+Вид сверху. Тёмные цеха, склад, офисы и подвал с туннелями.
+Цель рейда: собрать лут и уйти через один из выходов.
+
+Управление:
+    WASD / стрелки — движение
+    Мышь           — прицеливание
+    ЛКМ            — огонь
+    R              — перезарядка
+    E              — обыскать контейнер
+    Shift          — бег (тратит выносливость)
+    Ctrl           — присесть
+    TAB            — инвентарь
+    Esc            — пауза
+"""
+
+from __future__ import annotations
+
+import math
+import random
+
+import pygame
+
+# --------------------------------------------------------------------------- #
+#  Константы мира
+# --------------------------------------------------------------------------- #
+TILE = 32
+GW, GH = 72, 52
+WW, WH = GW * TILE, GH * TILE
+FPS = 60
+
+C_FLOOR = ((58, 58, 54), (53, 53, 49), (63, 62, 57), (49, 50, 47))
+C_WALL = (33, 33, 31)
+C_WALL_FACE = (47, 47, 43)
+C_WALL_TOP = (24, 24, 22)
+C_ACCENT = (154, 136, 102)
+C_ACCENT_HI = (214, 195, 152)
+C_TEXT = (208, 206, 197)
+C_DIM = (124, 122, 113)
+C_FAINT = (88, 87, 80)
+C_RED = (196, 74, 60)
+C_GREEN = (104, 186, 118)
+C_STAMINA = (196, 168, 84)
+C_PANEL = (16, 16, 14)
+
+LOOT_TABLE = {
+    "crate": ["Патроны 5.45x39", "Бинт", "Скотч", "Гайка", "Спички", "Сухари"],
+    "safe": ["Доллары", "Золотая цепочка", "Ключ от офиса", "Патроны 9x19"],
+    "weapon": ["АК-74Н", "Магазин 5.45", "Приклад АК", "Глушитель"],
+    "med": ["Аптечка", "Бинт", "Обезболивающее", "Жгут"],
+}
+
+LOOT_LABEL = {"crate": "ЯЩИК", "safe": "СЕЙФ", "weapon": "ОРУЖ.", "med": "МЕД."}
+LOOT_COLOR = {
+    "crate": (118, 90, 54),
+    "safe": (96, 98, 102),
+    "weapon": (74, 86, 60),
+    "med": (150, 148, 138),
+}
+
+SCAV_SPAWNS = [
+    (30, 10), (31, 26), (24, 9),        # цех
+    (48, 12), (60, 14), (56, 22),       # склад
+    (10, 40), (22, 36),                 # офисы
+    (42, 40), (50, 38),                 # подвал
+    (40, 18),                           # коридор
+]
+
+
+# --------------------------------------------------------------------------- #
+#  Утилиты
+# --------------------------------------------------------------------------- #
+def load_font(size: int, bold: bool = False) -> "pygame.font.Font":
+    return pygame.font.SysFont("bahnschrift,segoeui,tahoma,arial", size, bold=bold)
+
+
+def render_spaced(font, text, color, spacing=0):
+    if spacing == 0:
+        return font.render(text, True, color)
+    glyphs = [font.render(ch, True, color) for ch in text]
+    if not glyphs:
+        return pygame.Surface((1, font.get_height()), pygame.SRCALPHA)
+    width = sum(g.get_width() for g in glyphs) + spacing * (len(glyphs) - 1)
+    surf = pygame.Surface((max(1, width), font.get_height()), pygame.SRCALPHA)
+    x = 0
+    for g in glyphs:
+        surf.blit(g, (x, 0))
+        x += g.get_width() + spacing
+    return surf
+
+
+def make_radial(size: int = 192, power: float = 1.8) -> pygame.Surface:
+    surf = pygame.Surface((size, size), pygame.SRCALPHA)
+    half = size / 2.0
+    for y in range(size):
+        dy = (y - half) / half
+        for x in range(size):
+            dx = (x - half) / half
+            d = math.hypot(dx, dy)
+            if d >= 1.0:
+                continue
+            a = int((1.0 - d) ** power * 255)
+            surf.set_at((x, y), (255, 255, 255, a))
+    return surf
+
+
+def draw_bar(surf, rect, value, max_value, color, bg=(38, 38, 34)):
+    pygame.draw.rect(surf, bg, rect)
+    w = int(rect.w * max(0.0, min(1.0, value / max_value)))
+    if w > 0:
+        pygame.draw.rect(surf, color, (rect.x, rect.y, w, rect.h))
+    pygame.draw.rect(surf, (72, 72, 65), rect, 1)
+
+
+def panel(surf, rect, alpha=150):
+    s = pygame.Surface(rect.size, pygame.SRCALPHA)
+    s.fill((C_PANEL[0], C_PANEL[1], C_PANEL[2], alpha))
+    surf.blit(s, rect.topleft)
+    pygame.draw.rect(surf, (56, 56, 49), rect, 1)
+
+
+# --------------------------------------------------------------------------- #
+#  Карта завода
+# --------------------------------------------------------------------------- #
+class FactoryMap:
+    def __init__(self):
+        self.grid = [[1] * GW for _ in range(GH)]
+        self.props = []
+        self.loot = []
+        self.extracts = []
+        self.lamps = []
+        self.rooms = []
+        self.spawn_px = (10 * TILE + TILE // 2, 26 * TILE + TILE // 2)
+        self._build()
+
+    # -------------------------------------------------------------- #
+    def carve(self, x, y, w, h):
+        for j in range(max(0, y), min(GH, y + h)):
+            for i in range(max(0, x), min(GW, x + w)):
+                self.grid[j][i] = 0
+
+    def room(self, x, y, w, h, name):
+        self.carve(x, y, w, h)
+        self.rooms.append((x, y, w, h, name))
+
+    def add_prop(self, tx, ty, tw, th, kind):
+        for j in range(ty, ty + th):
+            for i in range(tx, tx + tw):
+                if 0 <= i < GW and 0 <= j < GH:
+                    self.grid[j][i] = 1
+        self.props.append({
+            "rect": pygame.Rect(tx * TILE, ty * TILE, tw * TILE, th * TILE),
+            "kind": kind,
+        })
+
+    def add_loot(self, tx, ty, kind):
+        if 0 <= tx < GW and 0 <= ty < GH:
+            self.grid[ty][tx] = 1
+        self.loot.append({
+            "rect": pygame.Rect(tx * TILE + 3, ty * TILE + 3, TILE - 6, TILE - 6),
+            "kind": kind,
+            "opened": False,
+        })
+
+    def lamp(self, tx, ty, radius):
+        self.lamps.append((tx * TILE + TILE // 2, ty * TILE + TILE // 2, radius))
+
+    # -------------------------------------------------------------- #
+    def _build(self):
+        # ---- помещения -------------------------------------------------
+        self.room(6, 8, 28, 22, "ЦЕХ")            # главный производственный цех
+        self.carve(34, 16, 10, 6)                 # коридор цех -> склад
+        self.room(44, 6, 22, 20, "СКЛАД")         # склад с контейнерами
+        self.room(50, 2, 8, 4, "ВОРОТА 0")        # выход на севере
+        self.carve(50, 5, 8, 3)                   # проход к воротам 0
+        self.room(6, 34, 22, 12, "ОФИСЫ")         # офисы
+        self.carve(14, 30, 6, 5)                  # цех -> офисы
+        self.room(34, 34, 20, 12, "ПОДВАЛ")       # подвал и туннели
+        self.carve(40, 26, 4, 9)                  # склад -> подвал
+        self.carve(28, 38, 7, 4)                  # офисы -> подвал
+        self.room(58, 36, 10, 8, "ВОРОТА 3")      # выход на юго-востоке
+        self.carve(54, 38, 5, 4)                  # подвал -> ворота 3
+
+        # ---- свет ------------------------------------------------------
+        for tx, ty in ((12, 12), (22, 12), (12, 22), (22, 22), (28, 18)):
+            self.lamp(tx, ty, 240)
+        for tx, ty in ((48, 12), (58, 12), (48, 20), (60, 20)):
+            self.lamp(tx, ty, 230)
+        for tx, ty in ((12, 38), (22, 38)):
+            self.lamp(tx, ty, 190)
+        for tx, ty in ((38, 38), (48, 40)):
+            self.lamp(tx, ty, 180)
+        self.lamp(40, 18, 170)
+        self.lamp(42, 30, 160)
+        self.lamp(53, 4, 150)
+        self.lamp(62, 40, 170)
+
+        # ---- цех: станки, колонны, конвейер ---------------------------
+        for ty in (11, 15, 19, 23):
+            self.add_prop(9, ty, 4, 2, "machine")
+        self.add_prop(16, 11, 3, 3, "machine")
+        self.add_prop(16, 22, 3, 3, "machine")
+        for tx, ty in ((20, 12), (20, 18), (20, 24), (26, 12), (26, 18), (26, 24)):
+            self.add_prop(tx, ty, 1, 1, "pillar")
+        self.add_prop(22, 28, 6, 1, "conveyor")
+        self.add_prop(28, 8, 1, 3, "pipe")
+
+        # ---- склад: стеллажи и паллеты --------------------------------
+        for tx in (46, 50, 54, 58, 62):
+            self.add_prop(tx, 8, 2, 10, "shelf")
+        self.add_prop(61, 19, 3, 3, "crates")
+        self.add_prop(45, 20, 2, 2, "crates")
+
+        # ---- офисы: столы и перегородки -------------------------------
+        for tx in (8, 13, 18):
+            self.add_prop(tx, 36, 3, 1, "desk")
+        for tx in (8, 13):
+            self.add_prop(tx, 41, 3, 1, "desk")
+        self.add_prop(17, 34, 1, 1, "pillar")
+        self.add_prop(26, 34, 1, 1, "pillar")
+        self.add_prop(26, 45, 1, 1, "pillar")
+
+        # ---- подвал: трубы и насосы -----------------------------------
+        self.add_prop(36, 36, 1, 8, "pipe")
+        self.add_prop(44, 36, 1, 8, "pipe")
+        self.add_prop(38, 44, 10, 1, "pipe")
+        self.add_prop(40, 40, 2, 2, "machine")
+
+        # ---- контейнеры с лутом ---------------------------------------
+        for tx, ty, kind in (
+            (30, 9, "crate"), (31, 29, "crate"), (15, 29, "crate"),
+            (48, 22, "crate"), (52, 22, "crate"), (56, 22, "weapon"),
+            (60, 22, "crate"), (64, 7, "crate"),
+            (10, 39, "safe"), (20, 39, "safe"), (23, 43, "med"), (8, 44, "crate"),
+            (39, 42, "crate"), (47, 42, "weapon"), (51, 35, "med"), (35, 35, "crate"),
+            (37, 17, "crate"),
+        ):
+            self.add_loot(tx, ty, kind)
+
+        # ---- зоны эвакуации -------------------------------------------
+        self.extracts.append({
+            "name": "ВОРОТА 0",
+            "rect": pygame.Rect(51 * TILE, 2 * TILE, 6 * TILE, 3 * TILE),
+        })
+        self.extracts.append({
+            "name": "ВОРОТА 3",
+            "rect": pygame.Rect(59 * TILE, 37 * TILE, 8 * TILE, 6 * TILE),
+        })
+
+    # -------------------------------------------------------------- #
+    def patrol_points(self, px, py, count=4):
+        pts = []
+        tx, ty = int(px // TILE), int(py // TILE)
+        tries = 0
+        while len(pts) < count and tries < 120:
+            tries += 1
+            nx = tx + random.randint(-6, 6)
+            ny = ty + random.randint(-6, 6)
+            if 0 <= nx < GW and 0 <= ny < GH and self.grid[ny][nx] == 0:
+                pts.append((nx * TILE + TILE // 2, ny * TILE + TILE // 2))
+        if not pts:
+            pts = [(px, py)]
+        return pts
+
+    # -------------------------------------------------------------- #
+    def build_surface(self) -> pygame.Surface:
+        surf = pygame.Surface((WW, WH))
+        surf.fill((7, 7, 7))
+        rng = random.Random(1337)
+
+        def floor_at(i, j):
+            return 0 <= i < GW and 0 <= j < GH and self.grid[j][i] == 0
+
+        # пол
+        for j in range(GH):
+            for i in range(GW):
+                if not floor_at(i, j):
+                    continue
+                base = C_FLOOR[rng.randrange(len(C_FLOOR))]
+                v = rng.randint(-6, 6)
+                col = tuple(max(0, min(255, c + v)) for c in base)
+                rect = pygame.Rect(i * TILE, j * TILE, TILE, TILE)
+                pygame.draw.rect(surf, col, rect)
+                pygame.draw.line(surf, (46, 46, 42),
+                                 (rect.x, rect.bottom - 1), (rect.right, rect.bottom - 1))
+                if rng.random() < 0.07:
+                    stain = (max(0, col[0] - 10), max(0, col[1] - 10), max(0, col[2] - 9))
+                    pygame.draw.ellipse(
+                        surf, stain,
+                        (rect.x + rng.randint(2, 12), rect.y + rng.randint(2, 12),
+                         rng.randint(8, 18), rng.randint(6, 14)),
+                    )
+
+        # стены
+        for j in range(GH):
+            for i in range(GW):
+                if floor_at(i, j):
+                    continue
+                rect = pygame.Rect(i * TILE, j * TILE, TILE, TILE)
+                pygame.draw.rect(surf, C_WALL, rect)
+                if floor_at(i, j + 1):
+                    pygame.draw.rect(surf, C_WALL_FACE, (rect.x, rect.bottom - 7, TILE, 7))
+                if floor_at(i, j - 1):
+                    pygame.draw.line(surf, C_WALL_TOP, (rect.x, rect.y), (rect.right, rect.y))
+                if floor_at(i - 1, j):
+                    pygame.draw.line(surf, (41, 41, 38), (rect.x, rect.y), (rect.x, rect.bottom))
+                if floor_at(i + 1, j):
+                    pygame.draw.line(surf, (41, 41, 38),
+                                     (rect.right - 1, rect.y), (rect.right - 1, rect.bottom))
+
+        # статичные объекты
+        for prop in self.props:
+            self._draw_prop(surf, prop)
+
+        return surf
+
+    # -------------------------------------------------------------- #
+    def _draw_prop(self, surf, prop):
+        r = prop["rect"]
+        kind = prop["kind"]
+
+        def bevel(color, hi=(+28, +28, +24), lo=(-22, -22, -20)):
+            pygame.draw.rect(surf, color, r)
+            hi_c = tuple(max(0, min(255, c + hi[i])) for i, c in enumerate(color))
+            lo_c = tuple(max(0, min(255, c + lo[i])) for i, c in enumerate(color))
+            pygame.draw.line(surf, hi_c, (r.x, r.y), (r.right - 1, r.y))
+            pygame.draw.line(surf, hi_c, (r.x, r.y), (r.x, r.bottom - 1))
+            pygame.draw.line(surf, lo_c, (r.x, r.bottom - 1), (r.right - 1, r.bottom - 1))
+            pygame.draw.line(surf, lo_c, (r.right - 1, r.y), (r.right - 1, r.bottom - 1))
+
+        if kind == "machine":
+            bevel((66, 68, 66))
+            inner = r.inflate(-10, -10)
+            pygame.draw.rect(surf, (48, 50, 48), inner)
+            pygame.draw.rect(surf, (90, 92, 88), (inner.x + 4, inner.y + 4, inner.w // 2, 5))
+            pygame.draw.circle(surf, (120, 110, 78), (inner.centerx, inner.centery), 4)
+        elif kind == "shelf":
+            bevel((78, 68, 48))
+            for y in range(r.y + 8, r.bottom - 6, 12):
+                pygame.draw.rect(surf, (58, 50, 36), (r.x + 3, y, r.w - 6, 6))
+                pygame.draw.line(surf, (96, 84, 60), (r.x + 3, y), (r.right - 3, y))
+        elif kind == "desk":
+            bevel((92, 74, 52))
+            pygame.draw.rect(surf, (30, 32, 32), (r.x + 5, r.y + 5, 9, 6))
+            pygame.draw.rect(surf, (54, 58, 54), (r.x + 5, r.y + 5, 9, 4))
+        elif kind == "pillar":
+            pygame.draw.rect(surf, (60, 60, 56), r)
+            pygame.draw.rect(surf, (76, 76, 70), r.inflate(-8, -8))
+        elif kind == "pipe":
+            color = (92, 94, 90)
+            if r.w >= r.h:
+                pygame.draw.rect(surf, color, (r.x, r.centery - 5, r.w, 10))
+                pygame.draw.line(surf, (128, 130, 124), (r.x, r.centery - 4),
+                                 (r.right, r.centery - 4))
+                pygame.draw.line(surf, (58, 60, 56), (r.x, r.centery + 4),
+                                 (r.right, r.centery + 4))
+            else:
+                pygame.draw.rect(surf, color, (r.centerx - 5, r.y, 10, r.h))
+                pygame.draw.line(surf, (128, 130, 124), (r.centerx - 4, r.y),
+                                 (r.centerx - 4, r.bottom))
+                pygame.draw.line(surf, (58, 60, 56), (r.centerx + 4, r.y),
+                                 (r.centerx + 4, r.bottom))
+        elif kind == "conveyor":
+            pygame.draw.rect(surf, (52, 52, 50), r)
+            for x in range(r.x + 4, r.right - 4, 12):
+                pygame.draw.circle(surf, (78, 78, 74), (x, r.centery), 3)
+            pygame.draw.line(surf, (34, 34, 32), (r.x, r.bottom - 1), (r.right, r.bottom - 1))
+        elif kind == "crates":
+            bevel((112, 86, 52))
+            pygame.draw.line(surf, (76, 58, 34), (r.x + 4, r.y + 4), (r.right - 4, r.bottom - 4), 2)
+            pygame.draw.line(surf, (76, 58, 34), (r.right - 4, r.y + 4), (r.x + 4, r.bottom - 4), 2)
+        else:
+            bevel((70, 70, 66))
+
+    # -------------------------------------------------------------- #
+    def build_minimap(self, scale=2):
+        w, h = GW * scale, GH * scale
+        mini = pygame.Surface((w, h))
+        mini.fill((10, 10, 10))
+        for j in range(GH):
+            for i in range(GW):
+                if self.grid[j][i] == 0:
+                    color = (74, 74, 68) if (i + j) % 2 else (68, 68, 62)
+                    mini.fill(color, (i * scale, j * scale, scale, scale))
+        return mini
+
+
+# --------------------------------------------------------------------------- #
+#  Сущности
+# --------------------------------------------------------------------------- #
+class Player:
+    def __init__(self, x, y):
+        self.x = float(x)
+        self.y = float(y)
+        self.r = 11.0
+        self.angle = 0.0
+        self.health = 100.0
+        self.max_health = 100.0
+        self.stamina = 100.0
+        self.mag = 30
+        self.mag_size = 30
+        self.reserve = 120
+        self.reload_timer = 0.0
+        self.fire_timer = 0.0
+        self.alive = True
+        self.inventory = []
+        self.moving = False
+        self.sprinting = False
+        self.crouch = False
+
+
+class Scav:
+    def __init__(self, x, y, waypoints):
+        self.x = float(x)
+        self.y = float(y)
+        self.r = 11.0
+        self.hp = 60.0
+        self.max_hp = 60.0
+        self.angle = random.uniform(0, math.tau)
+        self.waypoints = waypoints
+        self.wp = 0
+        self.state = "patrol"
+        self.lost = 0.0
+        self.fire_timer = random.uniform(0.6, 1.6)
+        self.alive = True
+        self.hit_flash = 0.0
+        self.seen = False
+
+
+# --------------------------------------------------------------------------- #
+#  Рейд
+# --------------------------------------------------------------------------- #
+class FactoryRaid:
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_caption("ЗАВОД — ESCAPE FROM TARKOV 2D")
+        self.screen = pygame.display.set_mode((1280, 720), pygame.RESIZABLE)
+        self.clock = pygame.time.Clock()
+
+        self.f_big = load_font(36, True)
+        self.f_med = load_font(20, True)
+        self.f_small = load_font(14)
+        self.f_small_bold = load_font(14, True)
+        self.f_tiny = load_font(11)
+        self.f_mono = pygame.font.SysFont("consolas", 15, bold=True)
+
+        self.map = FactoryMap()
+        self.world = self.map.build_surface()
+        self.minimap = self.map.build_minimap()
+
+        self.player = Player(*self.map.spawn_px)
+        self.scavs = [
+            Scav(tx * TILE + TILE // 2, ty * TILE + TILE // 2,
+                 self.map.patrol_points(tx * TILE + TILE // 2, ty * TILE + TILE // 2))
+            for tx, ty in SCAV_SPAWNS
+        ]
+
+        self.cam_x = 0.0
+        self.cam_y = 0.0
+        self.tracers = []
+        self.particles = []
+        self.flashes = []
+        self.toasts = []
+
+        self.shake = 0.0
+        self.damage_flash = 0.0
+        self.kills = 0
+        self.raid_time = 8 * 60.0
+        self.raid_total = 8 * 60.0
+        self.extract_progress = 0.0
+        self.extract_name = ""
+        self.state = "play"
+        self.running = True
+        self.result = None
+        self.time = 0.0
+        self.intro = 1.0
+        self.show_inventory = False
+
+        self.light_sprite = make_radial(192, 1.8)
+        self._light_cache = {}
+
+    # -------------------------------------------------------------- #
+    #  Служебное
+    # -------------------------------------------------------------- #
+    def _light(self, radius):
+        key = max(20, int(radius / 20) * 20)
+        sprite = self._light_cache.get(key)
+        if sprite is None:
+            sprite = pygame.transform.smoothscale(self.light_sprite, (key * 2, key * 2))
+            self._light_cache[key] = sprite
+        return sprite
+
+    def toast(self, text, duration=2.6):
+        self.toasts.append({"text": text, "t": duration})
+        if len(self.toasts) > 4:
+            self.toasts.pop(0)
+
+    def is_solid_px(self, x, y):
+        i, j = int(x // TILE), int(y // TILE)
+        if not (0 <= i < GW and 0 <= j < GH):
+            return True
+        return self.map.grid[j][i] == 1
+
+    def collides(self, x, y, r):
+        for i in range(int((x - r) // TILE), int((x + r) // TILE) + 1):
+            for j in range(int((y - r) // TILE), int((y + r) // TILE) + 1):
+                if not (0 <= i < GW and 0 <= j < GH):
+                    return True
+                if self.map.grid[j][i] == 1:
+                    rx, ry = i * TILE, j * TILE
+                    cx = max(rx, min(x, rx + TILE))
+                    cy = max(ry, min(y, ry + TILE))
+                    if (x - cx) ** 2 + (y - cy) ** 2 < r * r:
+                        return True
+        return False
+
+    def move_entity(self, ent, dx, dy):
+        nx = ent.x + dx
+        if not self.collides(nx, ent.y, ent.r):
+            ent.x = nx
+        ny = ent.y + dy
+        if not self.collides(ent.x, ny, ent.r):
+            ent.y = ny
+
+    def raycast(self, start, angle, max_d, targets):
+        """Возвращает (точка, цель, попал_в_стену)."""
+        dx, dy = math.cos(angle), math.sin(angle)
+        d = 10.0
+        while d < max_d:
+            x = start[0] + dx * d
+            y = start[1] + dy * d
+            if self.is_solid_px(x, y):
+                return (x, y), None, True
+            for t in targets:
+                if t.alive and (t.x - x) ** 2 + (t.y - y) ** 2 <= (t.r + 2) ** 2:
+                    return (x, y), t, False
+            d += 6.0
+        return (start[0] + dx * max_d, start[1] + dy * max_d), None, False
+
+    def add_blood(self, x, y, color=(150, 34, 30)):
+        for _ in range(7):
+            a = random.uniform(0, math.tau)
+            sp = random.uniform(30, 130)
+            self.particles.append({
+                "x": x, "y": y,
+                "vx": math.cos(a) * sp, "vy": math.sin(a) * sp,
+                "t": random.uniform(0.25, 0.55),
+                "color": color, "r": random.randint(1, 3),
+            })
+
+    # -------------------------------------------------------------- #
+    #  Игрок
+    # -------------------------------------------------------------- #
+    def start_reload(self):
+        p = self.player
+        if p.reload_timer > 0 or p.mag >= p.mag_size or p.reserve <= 0:
+            return
+        p.reload_timer = 2.0
+        self.toast("ПЕРЕЗАРЯДКА...", 1.6)
+
+    def player_shoot(self):
+        p = self.player
+        if p.reload_timer > 0 or p.fire_timer > 0 or not p.alive:
+            return
+        if p.mag <= 0:
+            self.start_reload()
+            return
+        p.mag -= 1
+        p.fire_timer = 0.11
+
+        spread = 0.055
+        if p.moving:
+            spread += 0.04
+        if p.sprinting:
+            spread += 0.10
+        if p.crouch:
+            spread *= 0.55
+        ang = p.angle + random.uniform(-spread, spread)
+
+        targets = [s for s in self.scavs if s.alive]
+        end, hit, _ = self.raycast((p.x, p.y), ang, 900, targets)
+        self.tracers.append({
+            "a": (p.x + math.cos(ang) * 16, p.y + math.sin(ang) * 16),
+            "b": end, "t": 0.05, "color": (255, 226, 150),
+        })
+        self.flashes.append({
+            "x": p.x + math.cos(ang) * 22, "y": p.y + math.sin(ang) * 22,
+            "r": 150, "t": 0.06,
+        })
+        self.shake = max(self.shake, 2.4)
+        if hit is not None:
+            dmg = random.randint(24, 34)
+            hit.hp -= dmg
+            hit.hit_flash = 0.12
+            self.add_blood(hit.x, hit.y)
+            if hit.hp <= 0:
+                hit.alive = False
+                self.kills += 1
+                self.toast("ДИКИЙ УСТРАНЁН", 2.0)
+
+    def player_interact(self):
+        p = self.player
+        best = None
+        best_d = 1e9
+        for c in self.map.loot:
+            if c["opened"]:
+                continue
+            d = math.hypot(c["rect"].centerx - p.x, c["rect"].centery - p.y)
+            if d < 52 and d < best_d:
+                best_d = d
+                best = c
+        if best is None:
+            return
+        best["opened"] = True
+        items = random.sample(LOOT_TABLE[best["kind"]], k=random.randint(1, 2))
+        p.inventory.extend(items)
+        self.toast("НАЙДЕНО: " + ", ".join(items), 3.2)
+
+    # -------------------------------------------------------------- #
+    #  Дикие
+    # -------------------------------------------------------------- #
+    def scav_shoot(self, s, dist):
+        p = self.player
+        ang = math.atan2(p.y - s.y, p.x - s.x)
+        acc = 0.88 if dist < 260 else 0.55
+        hit = random.random() < acc
+        if hit:
+            dmg = random.randint(5, 13)
+            p.health -= dmg
+            self.damage_flash = min(0.45, self.damage_flash + 0.25)
+            self.shake = max(self.shake, 5.0)
+            self.add_blood(p.x, p.y)
+            if p.health <= 0:
+                p.health = 0
+                p.alive = False
+                self.end_raid("dead")
+            self.tracers.append({
+                "a": (s.x, s.y), "b": (p.x, p.y), "t": 0.06, "color": (255, 150, 110),
+            })
+        else:
+            miss = ang + random.uniform(-0.25, 0.25)
+            end = (s.x + math.cos(miss) * dist, s.y + math.sin(miss) * dist)
+            self.tracers.append({
+                "a": (s.x, s.y), "b": end, "t": 0.06, "color": (255, 170, 120),
+            })
+        self.flashes.append({"x": s.x, "y": s.y, "r": 120, "t": 0.05})
+
+    def update_scav(self, s, dt):
+        if not s.alive:
+            return
+        p = self.player
+        s.hit_flash = max(0.0, s.hit_flash - dt)
+        s.fire_timer -= dt
+
+        dist = math.hypot(p.x - s.x, p.y - s.y)
+        can_see = False
+        if p.alive and dist < 540:
+            ang = math.atan2(p.y - s.y, p.x - s.x)
+            _, _, wall = self.raycast((s.x, s.y), ang, dist - 6, [])
+            can_see = not wall
+
+        if can_see:
+            s.seen = True
+            s.state = "chase"
+            s.lost = 0.0
+            s.angle = math.atan2(p.y - s.y, p.x - s.x)
+            if dist > 120:
+                speed = 105.0
+                self.move_entity(s, math.cos(s.angle) * speed * dt,
+                                 math.sin(s.angle) * speed * dt)
+            if s.fire_timer <= 0 and dist < 500:
+                s.fire_timer = random.uniform(0.7, 1.5)
+                self.scav_shoot(s, dist)
+        else:
+            if s.state == "chase":
+                s.lost += dt
+                if s.lost > 3.0:
+                    s.state = "patrol"
+            if s.state == "patrol":
+                if not s.waypoints:
+                    return
+                tx, ty = s.waypoints[s.wp]
+                dx, dy = tx - s.x, ty - s.y
+                d = math.hypot(dx, dy)
+                if d < 14:
+                    s.wp = (s.wp + 1) % len(s.waypoints)
+                else:
+                    s.angle = math.atan2(dy, dx)
+                    self.move_entity(s, dx / d * 46 * dt, dy / d * 46 * dt)
+
+    # -------------------------------------------------------------- #
+    #  Логика
+    # -------------------------------------------------------------- #
+    def end_raid(self, state):
+        if self.state != "play":
+            return
+        self.state = state
+        self.extract_progress = 0.0
+
+    def update_camera(self):
+        vw, vh = self.screen.get_size()
+        if vw < WW:
+            self.cam_x = max(0.0, min(WW - vw, self.player.x - vw / 2))
+        else:
+            self.cam_x = (WW - vw) / 2
+        if vh < WH:
+            self.cam_y = max(0.0, min(WH - vh, self.player.y - vh / 2))
+        else:
+            self.cam_y = (WH - vh) / 2
+
+    def update(self, dt):
+        self.time += dt
+        if self.intro > 0:
+            self.intro = max(0.0, self.intro - dt / 1.0)
+
+        p = self.player
+        p.fire_timer = max(0.0, p.fire_timer - dt)
+
+        # перезарядка
+        if p.reload_timer > 0:
+            p.reload_timer -= dt
+            if p.reload_timer <= 0:
+                need = p.mag_size - p.mag
+                take = min(need, p.reserve)
+                p.mag += take
+                p.reserve -= take
+
+        # движение
+        keys = pygame.key.get_pressed()
+        dx = dy = 0.0
+        if p.alive:
+            if keys[pygame.K_a] or keys[pygame.K_LEFT]:
+                dx -= 1
+            if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
+                dx += 1
+            if keys[pygame.K_w] or keys[pygame.K_UP]:
+                dy -= 1
+            if keys[pygame.K_s] or keys[pygame.K_DOWN]:
+                dy += 1
+
+        p.crouch = bool(keys[pygame.K_LCTRL] or keys[pygame.K_RCTRL])
+        want_sprint = bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
+        p.moving = bool(dx or dy)
+
+        speed = 168.0
+        if p.crouch:
+            speed *= 0.55
+        p.sprinting = want_sprint and p.moving and p.stamina > 1 and not p.crouch
+        if p.sprinting:
+            speed *= 1.55
+            p.stamina = max(0.0, p.stamina - 26 * dt)
+        else:
+            p.stamina = min(100.0, p.stamina + 18 * dt)
+
+        if p.moving:
+            length = math.hypot(dx, dy)
+            dx /= length
+            dy /= length
+            self.move_entity(p, dx * speed * dt, dy * speed * dt)
+
+        # прицел
+        mx, my = pygame.mouse.get_pos()
+        wx, wy = mx + self.cam_x, my + self.cam_y
+        p.angle = math.atan2(wy - p.y, wx - p.x)
+
+        # огонь
+        if p.alive and pygame.mouse.get_pressed()[0]:
+            self.player_shoot()
+
+        # дикие
+        for s in self.scavs:
+            self.update_scav(s, dt)
+
+        # эффекты
+        for t in self.tracers:
+            t["t"] -= dt
+        self.tracers = [t for t in self.tracers if t["t"] > 0]
+
+        for f in self.flashes:
+            f["t"] -= dt
+        self.flashes = [f for f in self.flashes if f["t"] > 0]
+
+        for part in self.particles:
+            part["t"] -= dt
+            part["x"] += part["vx"] * dt
+            part["y"] += part["vy"] * dt
+            part["vx"] *= 0.92
+            part["vy"] *= 0.92
+        self.particles = [q for q in self.particles if q["t"] > 0]
+
+        for toast in self.toasts:
+            toast["t"] -= dt
+        self.toasts = [t for t in self.toasts if t["t"] > 0]
+
+        self.shake = max(0.0, self.shake - dt * 14)
+        self.damage_flash = max(0.0, self.damage_flash - dt)
+
+        # эвакуация
+        inside = None
+        if p.alive:
+            for ex in self.map.extracts:
+                if ex["rect"].collidepoint(p.x, p.y):
+                    inside = ex
+                    break
+        if inside is not None:
+            self.extract_name = inside["name"]
+            self.extract_progress += dt
+            if self.extract_progress >= 5.0:
+                self.end_raid("extracted")
+        else:
+            self.extract_progress = max(0.0, self.extract_progress - dt * 2.0)
+            if self.extract_progress == 0:
+                self.extract_name = ""
+
+        # таймер рейда
+        if self.state == "play":
+            self.raid_time -= dt
+            if self.raid_time <= 0:
+                self.raid_time = 0
+                self.end_raid("mia")
+
+        self.update_camera()
+
+    # -------------------------------------------------------------- #
+    #  Ввод
+    # -------------------------------------------------------------- #
+    def events(self):
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                self.running = False
+                self.result = "menu"
+            elif event.type == pygame.VIDEORESIZE:
+                self.screen = pygame.display.set_mode(
+                    (max(960, event.w), max(600, event.h)), pygame.RESIZABLE
+                )
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    if self.state == "play":
+                        self.state = "paused"
+                    elif self.state == "paused":
+                        self.state = "play"
+                elif event.key == pygame.K_F11:
+                    pygame.display.toggle_fullscreen()
+                elif event.key == pygame.K_r:
+                    if self.state == "play":
+                        self.start_reload()
+                elif event.key == pygame.K_e:
+                    if self.state == "play":
+                        self.player_interact()
+                elif event.key == pygame.K_TAB:
+                    self.show_inventory = not self.show_inventory
+                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    if self.state in ("dead", "extracted", "mia"):
+                        self.running = False
+                        self.result = "menu"
+                    elif self.state == "paused":
+                        self.running = False
+                        self.result = "menu"
+                elif event.key == pygame.K_m:
+                    if self.state == "paused":
+                        self.running = False
+                        self.result = "menu"
+
+    # -------------------------------------------------------------- #
+    #  Отрисовка мира
+    # -------------------------------------------------------------- #
+    def draw_world(self):
+        screen = self.screen
+        vw, vh = screen.get_size()
+        shake_x = random.uniform(-self.shake, self.shake)
+        shake_y = random.uniform(-self.shake, self.shake)
+        cam_x = int(self.cam_x + shake_x)
+        cam_y = int(self.cam_y + shake_y)
+
+        if vw >= WW or vh >= WH:
+            screen.fill((6, 6, 6))
+            screen.blit(self.world, (0, 0))
+            self._draw_offset = (0, 0)
+            return
+
+        cam_x = max(0, min(WW - vw, cam_x))
+        cam_y = max(0, min(WH - vh, cam_y))
+        screen.blit(self.world, (0, 0), pygame.Rect(cam_x, cam_y, vw, vh))
+        self._draw_offset = (-cam_x, -cam_y)
+
+    def _sx(self, x):
+        return x + self._draw_offset[0]
+
+    def _sy(self, y):
+        return y + self._draw_offset[1]
+
+    def draw_extracts(self):
+        t = self.time
+        for ex in self.map.extracts:
+            r = ex["rect"]
+            rect = pygame.Rect(self._sx(r.x), self._sy(r.y), r.w, r.h)
+            if not rect.colliderect(self.screen.get_rect()):
+                continue
+            glow = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pulse = 0.5 + 0.5 * math.sin(t * 2.5)
+            glow.fill((70, 190, 110, int(24 + 22 * pulse)))
+            self.screen.blit(glow, rect.topleft)
+            pygame.draw.rect(self.screen, C_GREEN, rect, 2)
+            label = render_spaced(self.f_small_bold, "ВЫХОД  " + ex["name"], C_GREEN, 1)
+            self.screen.blit(label, (rect.centerx - label.get_width() // 2, rect.y + 6))
+
+    def draw_loot(self):
+        p = self.player
+        near = None
+        near_d = 52
+        for c in self.map.loot:
+            r = c["rect"]
+            rect = pygame.Rect(self._sx(r.x), self._sy(r.y), r.w, r.h)
+            if not rect.colliderect(self.screen.get_rect()):
+                continue
+            base = LOOT_COLOR[c["kind"]]
+            if c["opened"]:
+                base = tuple(max(0, v - 44) for v in base)
+            pygame.draw.rect(self.screen, base, rect)
+            pygame.draw.rect(self.screen, (24, 24, 22), rect, 1)
+            # ручка / символ
+            if c["kind"] == "med":
+                cx, cy = rect.center
+                pygame.draw.rect(self.screen, (188, 62, 54), (cx - 5, cy - 1, 10, 3))
+                pygame.draw.rect(self.screen, (188, 62, 54), (cx - 1, cy - 5, 3, 10))
+            elif c["kind"] == "safe":
+                pygame.draw.circle(self.screen, (150, 152, 156), rect.center, 5, 1)
+                pygame.draw.line(self.screen, (150, 152, 156), rect.center,
+                                 (rect.centerx + 3, rect.centery - 3), 1)
+            else:
+                pygame.draw.line(self.screen, (40, 40, 36),
+                                 (rect.x + 3, rect.y + 3), (rect.right - 3, rect.bottom - 3), 1)
+            if c["opened"]:
+                pygame.draw.line(self.screen, (60, 60, 56),
+                                 (rect.x + 4, rect.y + 4), (rect.right - 4, rect.bottom - 4), 2)
+            d = math.hypot(r.centerx - p.x, r.centery - p.y)
+            if not c["opened"] and d < near_d:
+                near_d = d
+                near = rect
+        if near is not None:
+            pygame.draw.rect(self.screen, C_ACCENT_HI, near.inflate(6, 6), 1)
+
+    def draw_scavs(self):
+        for s in self.scavs:
+            if not s.alive:
+                # труп
+                pos = (self._sx(s.x), self._sy(s.y))
+                pygame.draw.circle(self.screen, (60, 50, 42), pos, 9)
+                pygame.draw.circle(self.screen, (44, 34, 30), pos, 9, 1)
+                continue
+            x, y = self._sx(s.x), self._sy(s.y)
+            if not (-40 < x < self.screen.get_width() + 40 and
+                    -40 < y < self.screen.get_height() + 40):
+                continue
+            body = (128, 78, 60) if s.hit_flash <= 0 else (230, 210, 200)
+            # оружие
+            gx = x + math.cos(s.angle) * 18
+            gy = y + math.sin(s.angle) * 18
+            pygame.draw.line(self.screen, (34, 32, 30), (x, y), (gx, gy), 4)
+            pygame.draw.circle(self.screen, (52, 42, 34), (x, y), 11)
+            pygame.draw.circle(self.screen, body, (x, y), 9)
+            pygame.draw.circle(self.screen, (168, 138, 110), (x, y), 4)
+            if s.hp < s.max_hp:
+                bar = pygame.Rect(x - 14, y - 22, 28, 4)
+                pygame.draw.rect(self.screen, (30, 30, 28), bar)
+                w = int(28 * max(0, s.hp / s.max_hp))
+                pygame.draw.rect(self.screen, C_RED, (bar.x, bar.y, w, 4))
+            label = self.f_tiny.render("ДИКИЙ", True, (196, 132, 110))
+            self.screen.blit(label, (x - label.get_width() // 2, y + 12))
+
+    def draw_player(self):
+        p = self.player
+        x, y = self._sx(p.x), self._sy(p.y)
+        if not p.alive:
+            pygame.draw.circle(self.screen, (70, 60, 50), (x, y), 11)
+            pygame.draw.circle(self.screen, (40, 34, 30), (x, y), 11, 1)
+            return
+        gx = x + math.cos(p.angle) * 24
+        gy = y + math.sin(p.angle) * 24
+        # оружие
+        pygame.draw.line(self.screen, (30, 30, 28), (x, y), (gx, gy), 5)
+        pygame.draw.line(self.screen, (58, 58, 54), (x, y), (gx, gy), 2)
+        # тело
+        pygame.draw.circle(self.screen, (30, 34, 28), (x, y), 12)
+        pygame.draw.circle(self.screen, (84, 96, 72), (x, y), 10)
+        pygame.draw.circle(self.screen, (110, 122, 92), (x, y), 6)
+        pygame.draw.circle(self.screen, (176, 158, 126), (x, y), 4)
+        # направление
+        pygame.draw.line(self.screen, C_ACCENT_HI,
+                         (x + math.cos(p.angle) * 13, y + math.sin(p.angle) * 13),
+                         (x + math.cos(p.angle) * 18, y + math.sin(p.angle) * 18), 2)
+
+    def draw_effects(self):
+        for t in self.tracers:
+            pygame.draw.line(self.screen, t["color"],
+                             (self._sx(t["a"][0]), self._sy(t["a"][1])),
+                             (self._sx(t["b"][0]), self._sy(t["b"][1])), 2)
+        for part in self.particles:
+            pygame.draw.circle(self.screen, part["color"],
+                               (int(self._sx(part["x"])), int(self._sy(part["y"]))),
+                               part["r"])
+
+    def draw_darkness(self):
+        screen = self.screen
+        vw, vh = screen.get_size()
+        dark = pygame.Surface((vw, vh), pygame.SRCALPHA)
+        dark.fill((4, 4, 6, 172))
+
+        lights = []
+        for idx, (lx, ly, lr) in enumerate(self.map.lamps):
+            flicker = 1.0 + 0.03 * math.sin(self.time * 7.0 + idx * 1.7)
+            lights.append((lx, ly, lr * flicker))
+        p = self.player
+        if p.alive:
+            lights.append((p.x, p.y, 250))
+        for f in self.flashes:
+            lights.append((f["x"], f["y"], f["r"]))
+
+        for lx, ly, lr in lights:
+            sprite = self._light(lr)
+            dark.blit(sprite, (self._sx(lx) - lr, self._sy(ly) - lr),
+                      special_flags=pygame.BLEND_RGBA_SUB)
+        screen.blit(dark, (0, 0))
+
+    # -------------------------------------------------------------- #
+    #  HUD
+    # -------------------------------------------------------------- #
+    def draw_hud(self):
+        screen = self.screen
+        vw, vh = screen.get_size()
+        p = self.player
+
+        # ---- верх: локация и таймер -----------------------------------
+        panel(screen, pygame.Rect(24, 20, 210, 62), 140)
+        loc = render_spaced(self.f_small_bold, "ЗАВОД", C_ACCENT_HI, 2)
+        screen.blit(loc, (36, 30))
+        sub = self.f_tiny.render("ЛОКАЦИЯ 01  •  РЕЙД", True, C_FAINT)
+        screen.blit(sub, (36, 52))
+        kills = self.f_tiny.render(f"УСТРАНЕНО: {self.kills}", True, C_DIM)
+        screen.blit(kills, (36, 64))
+
+        secs = int(self.raid_time)
+        timer_rect = pygame.Rect(vw // 2 - 78, 20, 156, 54)
+        panel(screen, timer_rect, 150)
+        timer_text = f"{secs // 60:02d}:{secs % 60:02d}"
+        color = C_RED if secs < 60 else C_TEXT
+        timer = self.f_mono.render(timer_text, True, color)
+        screen.blit(timer, (timer_rect.centerx - timer.get_width() // 2, 27))
+        cap = render_spaced(self.f_tiny, "ДО ЭВАКУАЦИИ", C_FAINT, 1)
+        screen.blit(cap, (timer_rect.centerx - cap.get_width() // 2, 48))
+        # полоса времени
+        pygame.draw.rect(screen, (36, 36, 32),
+                         (timer_rect.x + 8, timer_rect.bottom - 7, timer_rect.w - 16, 3))
+        w = int((timer_rect.w - 16) * max(0.0, self.raid_time / self.raid_total))
+        pygame.draw.rect(screen, C_ACCENT,
+                         (timer_rect.x + 8, timer_rect.bottom - 7, w, 3))
+
+        # ---- миникарта ------------------------------------------------
+        mm = self.minimap
+        mm_rect = pygame.Rect(vw - 24 - mm.get_width() - 10,
+                              20, mm.get_width() + 10, mm.get_height() + 10)
+        panel(screen, mm_rect, 150)
+        screen.blit(mm, (mm_rect.x + 5, mm_rect.y + 5))
+        # отметки
+        scale = 2
+        for s in self.scavs:
+            if s.alive:
+                col = (200, 90, 74) if s.seen else (120, 76, 64)
+                px = mm_rect.x + 5 + int(s.x / TILE * scale)
+                py = mm_rect.y + 5 + int(s.y / TILE * scale)
+                pygame.draw.circle(screen, col, (px, py), 2)
+        for ex in self.map.extracts:
+            ex_r = ex["rect"]
+            px = mm_rect.x + 5 + int(ex_r.centerx / TILE * scale)
+            py = mm_rect.y + 5 + int(ex_r.centery / TILE * scale)
+            pygame.draw.circle(screen, C_GREEN, (px, py), 3)
+        if p.alive:
+            px = mm_rect.x + 5 + int(p.x / TILE * scale)
+            py = mm_rect.y + 5 + int(p.y / TILE * scale)
+            pygame.draw.circle(screen, C_ACCENT_HI, (px, py), 3)
+
+        # ---- здоровье / выносливость ---------------------------------
+        hp_rect = pygame.Rect(24, vh - 92, 262, 68)
+        panel(screen, hp_rect, 160)
+        screen.blit(self.f_tiny.render("СОСТОЯНИЕ", True, C_FAINT), (36, hp_rect.y + 8))
+        draw_bar(screen, pygame.Rect(36, hp_rect.y + 24, 238, 12),
+                 p.health, p.max_health, C_RED)
+        hp_text = self.f_tiny.render(f"HP {int(p.health)}/{int(p.max_health)}", True, C_TEXT)
+        screen.blit(hp_text, (36, hp_rect.y + 40))
+        draw_bar(screen, pygame.Rect(36, hp_rect.y + 52, 238, 5),
+                 p.stamina, 100, C_STAMINA)
+
+        # ---- оружие / патроны -----------------------------------------
+        ammo_rect = pygame.Rect(vw - 24 - 236, vh - 100, 236, 76)
+        panel(screen, ammo_rect, 160)
+        name = render_spaced(self.f_small_bold, "АК-74Н", C_ACCENT_HI, 1)
+        screen.blit(name, (ammo_rect.x + 14, ammo_rect.y + 10))
+        if p.reload_timer > 0:
+            status = "ПЕРЕЗАРЯДКА"
+            status_color = C_STAMINA
+        elif p.mag == 0:
+            status = "НЕТ ПАТРОНОВ"
+            status_color = C_RED
+        else:
+            status = "ГОТОВ"
+            status_color = C_GREEN
+        st = self.f_tiny.render(status, True, status_color)
+        screen.blit(st, (ammo_rect.right - 14 - st.get_width(), ammo_rect.y + 12))
+
+        ammo = self.f_big.render(f"{p.mag}", True, C_TEXT)
+        screen.blit(ammo, (ammo_rect.x + 14, ammo_rect.y + 28))
+        res = self.f_med.render(f"/ {p.reserve}", True, C_DIM)
+        screen.blit(res, (ammo_rect.x + 20 + ammo.get_width(), ammo_rect.y + 42))
+
+        # ---- подсказки / тосты ----------------------------------------
+        y = vh - 116
+        for toast in reversed(self.toasts):
+            alpha = 255 if toast["t"] > 0.5 else int(255 * toast["t"] / 0.5)
+            surf = render_spaced(self.f_small_bold, ">> " + toast["text"], C_ACCENT_HI, 1)
+            surf.set_alpha(alpha)
+            screen.blit(surf, (24, y))
+            y -= 20
+
+        # подсказка взаимодействия
+        p_pos = (p.x, p.y)
+        for c in self.map.loot:
+            if c["opened"]:
+                continue
+            if math.hypot(c["rect"].centerx - p.x, c["rect"].centery - p.y) < 52:
+                prompt = render_spaced(self.f_small_bold, "E — ОБЫСКАТЬ " +
+                                       LOOT_LABEL[c["kind"]], C_ACCENT_HI, 1)
+                screen.blit(prompt, (vw // 2 - prompt.get_width() // 2, vh - 150))
+                break
+
+        # эвакуация
+        if self.extract_progress > 0:
+            cap = render_spaced(self.f_med, "ЭВАКУАЦИЯ: " + self.extract_name,
+                                C_GREEN, 2)
+            screen.blit(cap, (vw // 2 - cap.get_width() // 2, vh - 210))
+            bar = pygame.Rect(vw // 2 - 130, vh - 178, 260, 10)
+            pygame.draw.rect(screen, (30, 44, 34), bar)
+            w = int(bar.w * min(1.0, self.extract_progress / 5.0))
+            pygame.draw.rect(screen, C_GREEN, (bar.x, bar.y, w, bar.h))
+            pygame.draw.rect(screen, (110, 150, 120), bar, 1)
+            note = self.f_tiny.render("ОСТАВАЙТЕСЬ В ЗОНЕ", True, C_DIM)
+            screen.blit(note, (vw // 2 - note.get_width() // 2, bar.bottom + 6))
+
+        # управление
+        hint = render_spaced(
+            self.f_tiny,
+            "WASD ДВИЖЕНИЕ   ЛКМ ОГОНЬ   R ПЕРЕЗАРЯДКА   E ЛУТ   "
+            "SHIFT БЕГ   CTRL ПРИСЕСТЬ   TAB ИНВЕНТАРЬ   ESC ПАУЗА",
+            C_FAINT, 1)
+        screen.blit(hint, (vw // 2 - hint.get_width() // 2, vh - 26))
+
+        # инвентарь
+        if self.show_inventory:
+            self.draw_inventory()
+
+        # вспышка урона
+        if self.damage_flash > 0:
+            overlay = pygame.Surface((vw, vh), pygame.SRCALPHA)
+            overlay.fill((150, 20, 16, int(110 * min(1.0, self.damage_flash / 0.35))))
+            screen.blit(overlay, (0, 0))
+
+    def draw_inventory(self):
+        screen = self.screen
+        vw, vh = screen.get_size()
+        rect = pygame.Rect(vw // 2 + 120, vh // 2 - 150, 320, 300)
+        panel(screen, rect, 210)
+        title = render_spaced(self.f_med, "ИНВЕНТАРЬ", C_ACCENT_HI, 2)
+        screen.blit(title, (rect.x + 16, rect.y + 12))
+        pygame.draw.line(screen, C_ACCENT, (rect.x + 16, rect.y + 42),
+                         (rect.right - 16, rect.y + 42), 1)
+        y = rect.y + 54
+        if not self.player.inventory:
+            empty = self.f_small.render("Пусто. Обыщите контейнеры (E).", True, C_DIM)
+            screen.blit(empty, (rect.x + 16, y))
+        else:
+            counts = {}
+            for item in self.player.inventory:
+                counts[item] = counts.get(item, 0) + 1
+            for item, count in list(counts.items())[:10]:
+                line = self.f_small.render(item, True, C_TEXT)
+                screen.blit(line, (rect.x + 16, y))
+                cnt = self.f_small_bold.render(f"x{count}", True, C_ACCENT)
+                screen.blit(cnt, (rect.right - 24 - cnt.get_width(), y))
+                y += 22
+        hint = self.f_tiny.render("TAB — ЗАКРЫТЬ", True, C_FAINT)
+        screen.blit(hint, (rect.x + 16, rect.bottom - 22))
+
+    # -------------------------------------------------------------- #
+    #  Оверлеи
+    # -------------------------------------------------------------- #
+    def draw_overlay(self):
+        if self.state == "play":
+            return
+        screen = self.screen
+        vw, vh = screen.get_size()
+        overlay = pygame.Surface((vw, vh), pygame.SRCALPHA)
+        overlay.fill((4, 4, 5, 200))
+        screen.blit(overlay, (0, 0))
+
+        if self.state == "paused":
+            title = "ПАУЗА"
+            color = C_ACCENT_HI
+            lines = [
+                "ESC — ПРОДОЛЖИТЬ",
+                "M или ENTER — В МЕНЮ",
+                "",
+                "WASD — движение      ЛКМ — огонь",
+                "R — перезарядка      E — обыскать",
+                "SHIFT — бег          CTRL — присесть",
+                "TAB — инвентарь",
+            ]
+        elif self.state == "dead":
+            title = "ВЫ ПОГИБЛИ"
+            color = C_RED
+            lines = [
+                f"Устранено диких: {self.kills}",
+                f"Собрано предметов: {len(self.player.inventory)}",
+                "",
+                "ENTER — В МЕНЮ",
+            ]
+        elif self.state == "extracted":
+            title = "РЕЙД ЗАВЕРШЁН"
+            color = C_GREEN
+            lines = [
+                f"Выход: {self.extract_name}",
+                f"Устранено диких: {self.kills}",
+                f"Собрано предметов: {len(self.player.inventory)}",
+                f"Время в рейде: {int(self.raid_total - self.raid_time)} сек.",
+                "",
+                "ENTER — В МЕНЮ",
+            ]
+        else:  # mia
+            title = "ВРЕМЯ ВЫШЛО"
+            color = C_STAMINA
+            lines = [
+                "СТАТУС: ПРОПАЛ БЕЗ ВЕСТИ",
+                f"Устранено диких: {self.kills}",
+                "",
+                "ENTER — В МЕНЮ",
+            ]
+
+        head = render_spaced(self.f_big, title, color, 4)
+        screen.blit(head, (vw // 2 - head.get_width() // 2, vh // 2 - 150))
+        pygame.draw.line(screen, color, (vw // 2 - 160, vh // 2 - 100),
+                         (vw // 2 + 160, vh // 2 - 100), 1)
+        y = vh // 2 - 76
+        for line in lines:
+            surf = self.f_small.render(line, True, C_TEXT if line else C_DIM)
+            screen.blit(surf, (vw // 2 - surf.get_width() // 2, y))
+            y += 24
+
+    # -------------------------------------------------------------- #
+    def draw(self):
+        self.draw_world()
+        self.draw_extracts()
+        self.draw_loot()
+        self.draw_scavs()
+        self.draw_player()
+        self.draw_effects()
+        self.draw_darkness()
+        self.draw_hud()
+        self.draw_overlay()
+
+        if self.intro > 0:
+            fade = pygame.Surface(self.screen.get_size())
+            fade.fill((0, 0, 0))
+            fade.set_alpha(int(255 * self.intro))
+            self.screen.blit(fade, (0, 0))
+
+        pygame.display.flip()
+
+    # -------------------------------------------------------------- #
+    def run(self):
+        self.update_camera()
+        while self.running:
+            dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
+            self.events()
+            if self.state == "play":
+                self.update(dt)
+            self.draw()
+        return self.result

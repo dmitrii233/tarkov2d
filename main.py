@@ -1,0 +1,1065 @@
+"""
+Escape from Tarkov 2D — главное меню.
+
+Запуск:
+    pip install pygame
+    python main.py
+
+Управление:
+    Мышь           — выбор пункта
+    W / S, ↑ / ↓   — навигация
+    Enter / ЛКМ    — подтвердить
+    F11            — полноэкранный режим
+    Esc            — выход
+"""
+
+from __future__ import annotations
+
+import datetime
+import math
+import random
+import sys
+
+try:
+    import pygame
+except ImportError:  # pragma: no cover
+    print("Pygame не установлен. Выполните: pip install pygame")
+    raise SystemExit(1)
+
+
+# --------------------------------------------------------------------------- #
+#  Палитра и константы
+# --------------------------------------------------------------------------- #
+BG_TOP = (20, 21, 18)
+BG_BOTTOM = (6, 6, 5)
+
+ACCENT = (154, 136, 102)         # фирменный бежево-золотой Tarkov
+ACCENT_HI = (212, 193, 150)      # подсветка
+TEXT = (206, 204, 195)
+TEXT_DIM = (124, 122, 113)
+TEXT_FAINT = (86, 85, 78)
+LINE = (54, 54, 48)
+PANEL = (22, 22, 19)
+DANGER = (158, 74, 60)
+C_GREEN = (104, 186, 118)
+C_RED = (196, 74, 60)
+
+START_SIZE = (1280, 720)
+FPS = 60
+
+
+# --------------------------------------------------------------------------- #
+#  Вспомогательные функции
+# --------------------------------------------------------------------------- #
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def lerp_color(c1, c2, t: float):
+    t = max(0.0, min(1.0, t))
+    return (
+        int(lerp(c1[0], c2[0], t)),
+        int(lerp(c1[1], c2[1], t)),
+        int(lerp(c1[2], c2[2], t)),
+    )
+
+
+def load_font(size: int, bold: bool = False) -> "pygame.font.Font":
+    """Bahnschrift — максимально близкий к шрифтам EFT на Windows."""
+    return pygame.font.SysFont("bahnschrift,segoeui,tahoma,arial", size, bold=bold)
+
+
+def render_spaced(font, text: str, color, spacing: int = 0):
+    """Рендер текста с трекингом (межбуквенным интервалом)."""
+    if spacing == 0:
+        return font.render(text, True, color)
+
+    glyphs = [font.render(ch, True, color) for ch in text]
+    if not glyphs:
+        return pygame.Surface((1, font.get_height()), pygame.SRCALPHA)
+
+    width = sum(g.get_width() for g in glyphs) + spacing * (len(glyphs) - 1)
+    surf = pygame.Surface((max(1, width), font.get_height()), pygame.SRCALPHA)
+    x = 0
+    for g in glyphs:
+        surf.blit(g, (x, 0))
+        x += g.get_width() + spacing
+    return surf
+
+
+def make_gradient(size):
+    w, h = size
+    strip = pygame.Surface((1, h))
+    for y in range(h):
+        t = y / max(1, h - 1)
+        t = t ** 0.85
+        strip.set_at((0, y), lerp_color(BG_TOP, BG_BOTTOM, t))
+    return pygame.transform.smoothscale(strip, (w, h))
+
+
+def make_radial(size: int = 256, power: float = 2.2) -> pygame.Surface:
+    """Мягкое белое свечение (для тумана и бликов)."""
+    surf = pygame.Surface((size, size), pygame.SRCALPHA)
+    half = size / 2.0
+    for y in range(size):
+        dy = (y - half) / half
+        for x in range(size):
+            dx = (x - half) / half
+            d = math.hypot(dx, dy)
+            if d >= 1.0:
+                continue
+            a = int((1.0 - d) ** power * 255)
+            surf.set_at((x, y), (255, 255, 255, a))
+    return surf
+
+
+def make_vignette(size, inner: float = 0.30, strength: int = 215) -> pygame.Surface:
+    w, h = size
+    sw, sh = 96, 54
+    small = pygame.Surface((sw, sh), pygame.SRCALPHA)
+    for y in range(sh):
+        ny = (y / (sh - 1) - 0.5) * 2.0
+        for x in range(sw):
+            nx = (x / (sw - 1) - 0.5) * 2.0
+            d = min(1.0, math.hypot(nx, ny) / 1.30)
+            a = int(max(0.0, (d - inner) / (1.0 - inner)) ** 1.7 * strength)
+            small.set_at((x, y), (0, 0, 0, a))
+    return pygame.transform.smoothscale(small, (w, h))
+
+
+def make_scanlines(size) -> pygame.Surface:
+    w, h = size
+    surf = pygame.Surface((w, h), pygame.SRCALPHA)
+    for y in range(0, h, 3):
+        pygame.draw.line(surf, (0, 0, 0, 22), (0, y), (w, y))
+    return surf
+
+
+def make_grain(size: int = 192, alpha: int = 22) -> pygame.Surface:
+    surf = pygame.Surface((size, size), pygame.SRCALPHA)
+    count = size * size // 5
+    for _ in range(count):
+        v = random.randrange(120, 255)
+        surf.set_at((random.randrange(size), random.randrange(size)), (v, v, v, alpha))
+    return surf
+
+
+def tint(surface: pygame.Surface, color) -> pygame.Surface:
+    out = surface.copy()
+    out.fill((color[0], color[1], color[2], 255), special_flags=pygame.BLEND_RGBA_MULT)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  Пыль и туман
+# --------------------------------------------------------------------------- #
+class Dust:
+    __slots__ = ("x", "y", "vx", "vy", "size", "alpha", "phase")
+
+    def __init__(self, w, h):
+        self.x = random.uniform(0, w)
+        self.y = random.uniform(0, h)
+        self.vx = random.uniform(-6, 6)
+        self.vy = random.uniform(-22, -6)
+        self.size = random.choice((1, 1, 1, 2))
+        self.alpha = random.randint(30, 110)
+        self.phase = random.uniform(0, math.tau)
+
+    def update(self, dt, w, h, t):
+        self.x += (self.vx + math.sin(t * 0.7 + self.phase) * 5) * dt
+        self.y += self.vy * dt
+        if self.y < -6:
+            self.y = h + 6
+            self.x = random.uniform(0, w)
+        if self.x < -6:
+            self.x = w + 6
+        elif self.x > w + 6:
+            self.x = -6
+
+
+class FogBlob:
+    __slots__ = ("bx", "by", "radius", "speed", "phase", "color", "alpha", "_sprite")
+
+    def __init__(self, w, h, glow: pygame.Surface):
+        self.bx = random.uniform(0.1, 0.9) * w
+        self.by = random.uniform(0.1, 0.95) * h
+        self.radius = random.randint(240, 520)
+        self.speed = random.uniform(0.06, 0.20)
+        self.phase = random.uniform(0, math.tau)
+        self.color = random.choice(
+            ((70, 68, 52), (48, 52, 46), (62, 54, 44), (40, 44, 42))
+        )
+        self.alpha = random.randint(28, 60)
+        self._sprite = pygame.transform.smoothscale(glow, (self.radius, self.radius))
+        self._sprite = tint(self._sprite, self.color)
+        self._sprite.set_alpha(self.alpha)
+
+    def draw(self, screen, t):
+        ox = math.sin(t * self.speed + self.phase) * 46
+        oy = math.cos(t * self.speed * 0.8 + self.phase) * 26
+        screen.blit(
+            self._sprite,
+            (self.bx + ox - self.radius / 2, self.by + oy - self.radius / 2),
+        )
+
+
+# --------------------------------------------------------------------------- #
+#  Кнопка меню
+# --------------------------------------------------------------------------- #
+class MenuButton:
+    def __init__(self, label: str, action: str, hint: str):
+        self.label = label
+        self.action = action
+        self.hint = hint
+        self.progress = 0.0
+        self.rect = pygame.Rect(0, 0, 0, 0)
+
+
+# --------------------------------------------------------------------------- #
+#  Главное меню
+# --------------------------------------------------------------------------- #
+class MainMenu:
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_caption("ESCAPE FROM TARKOV 2D")
+        self.screen = pygame.display.set_mode(START_SIZE, pygame.RESIZABLE)
+        self.clock = pygame.time.Clock()
+        self.fullscreen = False
+
+        self.font_logo = load_font(30, bold=True)
+        self.font_title = load_font(23, bold=True)
+        self.font_btn = load_font(21, bold=True)
+        self.font_small = load_font(14)
+        self.font_small_bold = load_font(14, bold=True)
+        self.font_tiny = load_font(11)
+        self.font_mono = pygame.font.SysFont("consolas", 13)
+
+        self.buttons = [
+            MenuButton("ИГРАТЬ", "play", "ВЫБОР КАРТЫ И РЕЖИМА"),
+            MenuButton("УБЕЖИЩЕ", "hideout", "УЛУЧШЕНИЯ И ПРОИЗВОДСТВО"),
+            MenuButton("ПЕРСОНАЖ", "character", "СНАРЯЖЕНИЕ И НАВЫКИ"),
+            MenuButton("ТОРГОВЛЯ", "trading", "БАРАХОЛКА И ТОРГОВЦЫ"),
+            MenuButton("КАРТЫ", "maps", "ПЛАНИРОВАНИЕ РЕЙДА"),
+            MenuButton("НАСТРОЙКИ", "settings", "ГРАФИКА, ЗВУК, УПРАВЛЕНИЕ"),
+            MenuButton("ВЫХОД", "quit", "ЗАВЕРШИТЬ СЕАНС"),
+        ]
+        self.selected = 0
+        self.running = True
+        self.result = None
+
+        # профиль
+        self.nickname = "NIGHT_HUNTER"
+        self.faction = "USEC"
+        self.level = 42
+        self.xp = 0.62
+
+        # «сервер»
+        self.online = 12480.0
+        self.ping = 23
+        self.ping_timer = 0.0
+
+        # событие
+        self.event_seconds = 2 * 3600 + 14 * 60 + 7
+
+        # анимация
+        self.time = 0.0
+        self.intro = 1.0
+        self.toast_text = ""
+        self.toast_timer = 0.0
+
+        self.glow = make_radial(256)
+        self.dust = []
+        self.fog = []
+        self._build_layers()
+        self._spawn_particles()
+
+    # ------------------------------------------------------------------ #
+    def _build_layers(self):
+        size = self.screen.get_size()
+        self.background = make_gradient(size)
+        self.vignette = make_vignette(size)
+        self.scanlines = make_scanlines(size)
+        self.grain = make_grain()
+        self.grain_offset = (0, 0)
+
+    def _spawn_particles(self):
+        w, h = self.screen.get_size()
+        self.dust = [Dust(w, h) for _ in range(85)]
+        self.fog = [FogBlob(w, h, self.glow) for _ in range(7)]
+
+    # ------------------------------------------------------------------ #
+    def _layout(self):
+        w, h = self.screen.get_size()
+        pad = 56
+        top_h = 66
+        bottom_h = 46
+
+        self.profile_rect = pygame.Rect(pad, top_h + 38, 300, 128)
+
+        menu_x = pad
+        menu_y = self.profile_rect.bottom + 44
+        btn_w, btn_h, gap = 300, 46, 4
+        for i, btn in enumerate(self.buttons):
+            btn.rect = pygame.Rect(menu_x, menu_y + i * (btn_h + gap), btn_w, btn_h)
+
+        card_w = 360
+        self.card_rect = pygame.Rect(w - pad - card_w, top_h + 90, card_w, 176)
+
+        self.top_h = top_h
+        self.bottom_h = bottom_h
+        self.pad = pad
+
+    # ------------------------------------------------------------------ #
+    def _activate(self):
+        action = self.buttons[self.selected].action
+        if action == "quit":
+            self.result = "quit"
+            self.running = False
+            return
+        if action == "play":
+            self.result = "play"
+            self.running = False
+            return
+        messages = {
+            "hideout": "ПЕРЕХОД В УБЕЖИЩЕ...",
+            "character": "ОТКРЫТИЕ ПРОФИЛЯ...",
+            "trading": "ПОДКЛЮЧЕНИЕ К БАРАХОЛКЕ...",
+            "maps": "ЗАГРУЗКА КАРТ...",
+            "settings": "ОТКРЫТИЕ НАСТРОЕК...",
+        }
+        self.toast_text = messages.get(action, "")
+        self.toast_timer = 2.6
+        print(f"[MENU] {action}")
+
+    # ------------------------------------------------------------------ #
+    def handle_event(self, event):
+        if event.type == pygame.QUIT:
+            self.running = False
+            self.result = "quit"
+            return
+
+        if event.type == pygame.VIDEORESIZE:
+            self.screen = pygame.display.set_mode(
+                (max(960, event.w), max(600, event.h)), pygame.RESIZABLE
+            )
+            self._build_layers()
+            self._spawn_particles()
+            return
+
+        if event.type == pygame.MOUSEMOTION:
+            for i, btn in enumerate(self.buttons):
+                if btn.rect.collidepoint(event.pos):
+                    self.selected = i
+                    break
+
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            for i, btn in enumerate(self.buttons):
+                if btn.rect.collidepoint(event.pos):
+                    self.selected = i
+                    self._activate()
+                    break
+
+        if event.type == pygame.KEYDOWN:
+            if event.key in (pygame.K_DOWN, pygame.K_s):
+                self.selected = (self.selected + 1) % len(self.buttons)
+            elif event.key in (pygame.K_UP, pygame.K_w):
+                self.selected = (self.selected - 1) % len(self.buttons)
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                self._activate()
+            elif event.key == pygame.K_ESCAPE:
+                self.result = "quit"
+                self.running = False
+            elif event.key == pygame.K_F11:
+                self._toggle_fullscreen()
+
+    def _toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        if self.fullscreen:
+            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            self.screen = pygame.display.set_mode(START_SIZE, pygame.RESIZABLE)
+        self._build_layers()
+        self._spawn_particles()
+
+    # ------------------------------------------------------------------ #
+    def update(self, dt):
+        self.time += dt
+        if self.intro > 0:
+            self.intro = max(0.0, self.intro - dt / 1.1)
+        if self.toast_timer > 0:
+            self.toast_timer = max(0.0, self.toast_timer - dt)
+
+        w, h = self.screen.get_size()
+        for d in self.dust:
+            d.update(dt, w, h, self.time)
+
+        # «онлайн» и пинг живут своей жизнью
+        self.online += random.uniform(-8, 8) * dt
+        self.online = max(9000, min(15000, self.online))
+        self.ping_timer -= dt
+        if self.ping_timer <= 0:
+            self.ping_timer = random.uniform(1.5, 3.5)
+            self.ping = max(12, min(60, self.ping + random.randint(-4, 4)))
+
+        self.event_seconds = max(0, self.event_seconds - dt)
+
+        for i, btn in enumerate(self.buttons):
+            target = 1.0 if i == self.selected else 0.0
+            btn.progress += (target - btn.progress) * min(1.0, dt * 16.0)
+
+        self.grain_offset = (random.randrange(0, 192), random.randrange(0, 192))
+
+    # ------------------------------------------------------------------ #
+    def draw_background(self):
+        screen = self.screen
+        w, h = screen.get_size()
+        screen.blit(self.background, (0, 0))
+
+        for blob in self.fog:
+            blob.draw(screen, self.time)
+
+        # тонкая техническая сетка
+        grid = pygame.Surface((w, h), pygame.SRCALPHA)
+        step = 64
+        for x in range(0, w, step):
+            pygame.draw.line(grid, (255, 255, 255, 6), (x, 0), (x, h))
+        for y in range(0, h, step):
+            pygame.draw.line(grid, (255, 255, 255, 6), (0, y), (w, y))
+        screen.blit(grid, (0, 0))
+
+        # большие концентрические окружности — намёк на схему карты
+        rings = pygame.Surface((w, h), pygame.SRCALPHA)
+        cx, cy = int(w * 0.72), int(h * 0.56)
+        for r in range(180, 620, 110):
+            pygame.draw.circle(rings, (255, 255, 255, 8), (cx, cy), r, 1)
+        screen.blit(rings, (0, 0))
+
+        # пыль
+        dust_layer = pygame.Surface((w, h), pygame.SRCALPHA)
+        for d in self.dust:
+            pygame.draw.circle(
+                dust_layer, (210, 205, 190, d.alpha), (int(d.x), int(d.y)), d.size
+            )
+        screen.blit(dust_layer, (0, 0))
+
+        # зерно
+        ox, oy = self.grain_offset
+        gw, gh = self.grain.get_size()
+        for ty in range(-oy, h, gh):
+            for tx in range(-ox, w, gw):
+                screen.blit(self.grain, (tx, ty))
+
+        screen.blit(self.scanlines, (0, 0))
+        screen.blit(self.vignette, (0, 0))
+
+    # ------------------------------------------------------------------ #
+    def draw_header(self):
+        screen = self.screen
+        w, _ = screen.get_size()
+        pad = self.pad
+        cy = self.top_h // 2
+
+        logo = render_spaced(self.font_logo, "ESCAPE FROM TARKOV", ACCENT_HI, 4)
+        screen.blit(logo, (pad, cy - logo.get_height() // 2))
+
+        tag_x = pad + logo.get_width() + 14
+        tag_rect = pygame.Rect(tag_x, cy - 13, 40, 26)
+        pygame.draw.rect(screen, ACCENT, tag_rect, border_radius=2)
+        tag = render_spaced(self.font_small_bold, "2D", (18, 18, 16), 1)
+        screen.blit(tag, (tag_rect.centerx - tag.get_width() // 2,
+                          tag_rect.centery - tag.get_height() // 2))
+
+        # правая часть шапки
+        clock = datetime.datetime.now().strftime("%H:%M:%S")
+        right_items = [
+            (f"ОНЛАЙН {int(self.online):,}".replace(",", " "), TEXT_DIM),
+            (f"СЕРВЕР EU-1", TEXT_DIM),
+            (clock, ACCENT),
+        ]
+        x = w - pad
+        for text, color in right_items:
+            surf = self.font_mono.render(text, True, color)
+            x -= surf.get_width()
+            screen.blit(surf, (x, cy - surf.get_height() // 2))
+            x -= 26
+
+        # индикатор соединения
+        blink = 0.55 + 0.45 * math.sin(self.time * 3.0)
+        dot_color = lerp_color((60, 90, 60), (120, 200, 120), blink)
+        pygame.draw.circle(screen, dot_color, (x - 4, cy), 4)
+        ping = self.font_mono.render(f"{self.ping} МС", True, TEXT_DIM)
+        screen.blit(ping, (x - 4 - 14 - ping.get_width(), cy - ping.get_height() // 2))
+
+        pygame.draw.line(screen, LINE, (pad, self.top_h), (w - pad, self.top_h), 1)
+
+    # ------------------------------------------------------------------ #
+    def draw_profile(self):
+        screen = self.screen
+        r = self.profile_rect
+
+        panel = pygame.Surface(r.size, pygame.SRCALPHA)
+        panel.fill((20, 20, 17, 130))
+        screen.blit(panel, r.topleft)
+        pygame.draw.rect(screen, LINE, r, 1)
+        pygame.draw.rect(screen, ACCENT, (r.x, r.y, 3, r.h))
+
+        # аватар
+        av = pygame.Rect(r.x + 16, r.y + 16, 76, 76)
+        pygame.draw.rect(screen, (28, 28, 24), av)
+        pygame.draw.rect(screen, ACCENT, av, 1)
+        mono = render_spaced(self.font_logo, self.nickname[0], ACCENT_HI, 0)
+        screen.blit(mono, (av.centerx - mono.get_width() // 2,
+                           av.centery - mono.get_height() // 2))
+
+        # бейдж уровня
+        badge = pygame.Rect(av.right - 18, av.bottom - 14, 34, 20)
+        pygame.draw.rect(screen, (14, 14, 12), badge)
+        pygame.draw.rect(screen, ACCENT, badge, 1)
+        lvl = self.font_small_bold.render(str(self.level), True, ACCENT_HI)
+        screen.blit(lvl, (badge.centerx - lvl.get_width() // 2,
+                          badge.centery - lvl.get_height() // 2))
+
+        tx = av.right + 16
+        name = render_spaced(self.font_title, self.nickname, TEXT, 1)
+        screen.blit(name, (tx, r.y + 18))
+
+        faction = self.font_small_bold.render(self.faction, True, ACCENT)
+        screen.blit(faction, (tx, r.y + 46))
+
+        status = self.font_tiny.render("СТАТУС: В СЕТИ", True, TEXT_FAINT)
+        screen.blit(status, (tx + faction.get_width() + 12, r.y + 48))
+
+        # опыт
+        bar = pygame.Rect(tx, r.y + 76, r.width - (tx - r.x) - 18, 5)
+        pygame.draw.rect(screen, (40, 40, 35), bar)
+        fill = bar.copy()
+        fill.width = max(1, int(bar.width * self.xp))
+        pygame.draw.rect(screen, ACCENT, fill)
+        xp_text = self.font_tiny.render(
+            f"ОПЫТ  {int(self.xp * 100)}%", True, TEXT_DIM
+        )
+        screen.blit(xp_text, (tx, bar.bottom + 6))
+
+    # ------------------------------------------------------------------ #
+    def draw_buttons(self):
+        screen = self.screen
+        for i, btn in enumerate(self.buttons):
+            p = btn.progress
+            r = btn.rect
+            is_quit = btn.action == "quit"
+
+            panel = pygame.Surface(r.size, pygame.SRCALPHA)
+            panel.fill((24, 24, 20, int(26 + 74 * p)))
+            screen.blit(panel, r.topleft)
+
+            # левая акцентная полоса
+            bar_h = int(r.h * (0.30 + 0.70 * p))
+            bar_rect = pygame.Rect(
+                r.x, r.y + (r.h - bar_h) // 2, int(3 + 3 * p), bar_h
+            )
+            bar_color = lerp_color(LINE, DANGER if is_quit else ACCENT_HI, p)
+            pygame.draw.rect(screen, bar_color, bar_rect)
+
+            # подсветка строки
+            if p > 0.01:
+                hl = pygame.Surface((r.w, r.h), pygame.SRCALPHA)
+                hl.fill((255, 240, 200, int(14 * p)))
+                screen.blit(hl, r.topleft)
+
+            label_color = lerp_color(TEXT_DIM, ACCENT_HI if not is_quit else (214, 132, 116), p)
+            label = render_spaced(self.font_btn, btn.label, label_color, 2)
+            lx = r.x + 22 + int(10 * p)
+            screen.blit(label, (lx, r.centery - label.get_height() // 2))
+
+            # маркер выбора
+            if p > 0.02:
+                chx = r.x + 22 + int(10 * p) + label.get_width() + 14
+                alpha = int(200 * p)
+                chev = self.font_small_bold.render(">>", True, ACCENT_HI)
+                chev.set_alpha(alpha)
+                screen.blit(chev, (chx, r.centery - chev.get_height() // 2))
+
+            # подсказка справа от кнопки
+            if p > 0.02:
+                hint = render_spaced(self.font_tiny, btn.hint, TEXT_FAINT, 1)
+                hint.set_alpha(int(190 * p))
+                screen.blit(hint, (r.right + 18, r.centery - hint.get_height() // 2))
+
+            pygame.draw.line(screen, (30, 30, 26), (r.x, r.bottom), (r.right, r.bottom), 1)
+
+    # ------------------------------------------------------------------ #
+    def draw_card(self):
+        screen = self.screen
+        r = self.card_rect
+
+        panel = pygame.Surface(r.size, pygame.SRCALPHA)
+        panel.fill((18, 18, 15, 150))
+        screen.blit(panel, r.topleft)
+        pygame.draw.rect(screen, LINE, r, 1)
+        pygame.draw.rect(screen, ACCENT, (r.x, r.y, r.w, 2))
+
+        x = r.x + 20
+        y = r.y + 18
+
+        title = render_spaced(self.font_tiny, "СПЕЦОПЕРАЦИЯ", ACCENT, 3)
+        screen.blit(title, (x, y))
+
+        big = render_spaced(self.font_title, "ТАРКОВ 2D", TEXT, 2)
+        screen.blit(big, (x, y + 20))
+
+        desc = self.font_small.render(
+            "Событие: рейд на рассвете", True, TEXT_DIM
+        )
+        screen.blit(desc, (x, y + 54))
+
+        # таймер
+        secs = int(self.event_seconds)
+        timer_text = f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+        timer = render_spaced(self.font_title, timer_text, ACCENT_HI, 2)
+        screen.blit(timer, (x, y + 80))
+
+        # прогресс события
+        bar = pygame.Rect(x, r.bottom - 30, r.w - 40, 5)
+        pygame.draw.rect(screen, (40, 40, 35), bar)
+        fill = bar.copy()
+        fill.width = max(1, int(bar.width * 0.37))
+        pygame.draw.rect(screen, ACCENT, fill)
+
+        note = self.font_tiny.render("ДО КОНЦА СОБЫТИЯ", True, TEXT_FAINT)
+        screen.blit(note, (x, bar.y - 16))
+
+        # декоративный угол
+        pygame.draw.line(screen, ACCENT, (r.right - 26, r.bottom - 12),
+                         (r.right - 12, r.bottom - 12), 1)
+        pygame.draw.line(screen, ACCENT, (r.right - 12, r.bottom - 26),
+                         (r.right - 12, r.bottom - 12), 1)
+
+    # ------------------------------------------------------------------ #
+    def draw_footer(self):
+        screen = self.screen
+        w, h = screen.get_size()
+        pad = self.pad
+        y = h - self.bottom_h
+
+        pygame.draw.line(screen, LINE, (pad, y), (w - pad, y), 1)
+
+        cy = y + self.bottom_h // 2
+        left = self.font_tiny.render(
+            "ВЕРСИЯ 0.1.0   |   СБОРКА 2D", True, TEXT_FAINT
+        )
+        screen.blit(left, (pad, cy - left.get_height() // 2))
+
+        hint_text = "W/S  ВЫБОР    ENTER  ПОДТВЕРДИТЬ    F11  ЭКРАН    ESC  ВЫХОД"
+        hint = render_spaced(self.font_tiny, hint_text, TEXT_FAINT, 1)
+        screen.blit(hint, (w - pad - hint.get_width(), cy - hint.get_height() // 2))
+
+        # тост
+        if self.toast_timer > 0 and self.toast_text:
+            alpha = 255 if self.toast_timer > 0.5 else int(255 * (self.toast_timer / 0.5))
+            toast = render_spaced(self.font_small_bold, ">> " + self.toast_text, ACCENT_HI, 1)
+            toast.set_alpha(alpha)
+            screen.blit(toast, (pad, y - 34))
+
+    # ------------------------------------------------------------------ #
+    def draw(self):
+        self.draw_background()
+        self.draw_header()
+        self.draw_profile()
+        self.draw_buttons()
+        self.draw_card()
+        self.draw_footer()
+
+        if self.intro > 0:
+            fade = pygame.Surface(self.screen.get_size())
+            fade.fill((0, 0, 0))
+            fade.set_alpha(int(255 * (self.intro ** 1.5)))
+            self.screen.blit(fade, (0, 0))
+
+        pygame.display.flip()
+
+    # ------------------------------------------------------------------ #
+    def run(self):
+        while self.running:
+            dt = self.clock.tick(FPS) / 1000.0
+            dt = min(dt, 0.05)
+
+            for event in pygame.event.get():
+                self.handle_event(event)
+
+            self._layout()
+            self.update(dt)
+            self.draw()
+
+        return self.result
+
+
+# --------------------------------------------------------------------------- #
+#  Экран выбора локации
+# --------------------------------------------------------------------------- #
+class LocationSelect:
+    """Выбор локации перед рейдом (в стиле карты Tarkov)."""
+
+    LOCATIONS = [
+        {"name": "ЗАВОД", "sub": "ЦЕХ • СКЛАД • ОФИСЫ • ПОДВАЛ",
+         "threat": "ВЫСОКАЯ", "available": True},
+        {"name": "ТАМОЖНЯ", "sub": "ПОСТ • ОБЩЕЖИТИЕ • САРАИ",
+         "threat": "СРЕДНЯЯ", "available": False},
+        {"name": "ЛЕС", "sub": "ЛЕСОПИЛКА • СТРОЙКА • ГОРА",
+         "threat": "СРЕДНЯЯ", "available": False},
+        {"name": "УЛИЦЫ ТАРКОВА", "sub": "ЦЕНТР ГОРОДА",
+         "threat": "КРИТИЧЕСКАЯ", "available": False},
+    ]
+
+    # схема завода в тайлах: (x, y, w, h, подпись, это_выход)
+    ROOMS = [
+        (6, 8, 28, 22, "ЦЕХ", False),
+        (44, 6, 22, 20, "СКЛАД", False),
+        (50, 2, 8, 4, "В0", True),
+        (6, 34, 22, 12, "ОФИСЫ", False),
+        (34, 34, 20, 12, "ПОДВАЛ", False),
+        (58, 36, 10, 8, "В3", True),
+    ]
+    CORRIDORS = [
+        (34, 16, 10, 6), (50, 5, 8, 3), (14, 30, 6, 5),
+        (40, 26, 4, 9), (28, 38, 7, 4), (54, 38, 5, 4),
+    ]
+
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_caption("ESCAPE FROM TARKOV 2D — ВЫБОР ЛОКАЦИИ")
+        self.screen = pygame.display.set_mode(START_SIZE, pygame.RESIZABLE)
+        self.clock = pygame.time.Clock()
+
+        self.font_logo = load_font(26, bold=True)
+        self.font_title = load_font(24, bold=True)
+        self.font_card = load_font(21, bold=True)
+        self.font_small = load_font(14)
+        self.font_small_bold = load_font(14, bold=True)
+        self.font_tiny = load_font(11)
+        self.font_mono = pygame.font.SysFont("consolas", 13)
+
+        self.selected = 0
+        self.progress = [0.0] * len(self.LOCATIONS)
+        self.running = True
+        self.result = None
+        self.time = 0.0
+        self.intro = 1.0
+        self.toast_text = ""
+        self.toast_timer = 0.0
+
+        self.glow = make_radial(256)
+        self._build_layers()
+        self._spawn_particles()
+
+    # ------------------------------------------------------------------ #
+    def _build_layers(self):
+        size = self.screen.get_size()
+        self.background = make_gradient(size)
+        self.vignette = make_vignette(size)
+        self.scanlines = make_scanlines(size)
+        self.grain = make_grain()
+        self.grain_offset = (0, 0)
+
+    def _spawn_particles(self):
+        w, h = self.screen.get_size()
+        self.dust = [Dust(w, h) for _ in range(70)]
+        self.fog = [FogBlob(w, h, self.glow) for _ in range(6)]
+
+    # ------------------------------------------------------------------ #
+    def _layout(self):
+        w, h = self.screen.get_size()
+        self.pad = 56
+        self.top_h = 66
+        self.bottom_h = 46
+
+        self.card_rects = []
+        cw, ch, gap = 380, 74, 10
+        start_y = self.top_h + 96
+        for i in range(len(self.LOCATIONS)):
+            self.card_rects.append(
+                pygame.Rect(self.pad, start_y + i * (ch + gap), cw, ch)
+            )
+
+        px = self.pad + cw + 40
+        self.preview_rect = pygame.Rect(
+            px, start_y, max(300, w - px - self.pad), 4 * (ch + gap) - gap
+        )
+
+    # ------------------------------------------------------------------ #
+    def _select_location(self):
+        loc = self.LOCATIONS[self.selected]
+        if not loc["available"]:
+            self.toast_text = f"ЛОКАЦИЯ «{loc['name']}» НЕДОСТУПНА"
+            self.toast_timer = 2.4
+            return
+        self.result = "factory"
+        self.running = False
+
+    def handle_event(self, event):
+        if event.type == pygame.QUIT:
+            self.running = False
+            self.result = None
+        elif event.type == pygame.VIDEORESIZE:
+            self.screen = pygame.display.set_mode(
+                (max(960, event.w), max(600, event.h)), pygame.RESIZABLE
+            )
+            self._build_layers()
+            self._spawn_particles()
+        elif event.type == pygame.MOUSEMOTION:
+            for i, rect in enumerate(self.card_rects):
+                if rect.collidepoint(event.pos):
+                    self.selected = i
+                    break
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            for i, rect in enumerate(self.card_rects):
+                if rect.collidepoint(event.pos):
+                    self.selected = i
+                    self._select_location()
+                    break
+        elif event.type == pygame.KEYDOWN:
+            if event.key in (pygame.K_DOWN, pygame.K_s):
+                self.selected = (self.selected + 1) % len(self.LOCATIONS)
+            elif event.key in (pygame.K_UP, pygame.K_w):
+                self.selected = (self.selected - 1) % len(self.LOCATIONS)
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                self._select_location()
+            elif event.key == pygame.K_ESCAPE:
+                self.result = None
+                self.running = False
+
+    # ------------------------------------------------------------------ #
+    def update(self, dt):
+        self.time += dt
+        if self.intro > 0:
+            self.intro = max(0.0, self.intro - dt / 1.0)
+        if self.toast_timer > 0:
+            self.toast_timer = max(0.0, self.toast_timer - dt)
+
+        w, h = self.screen.get_size()
+        for d in self.dust:
+            d.update(dt, w, h, self.time)
+
+        for i in range(len(self.progress)):
+            target = 1.0 if i == self.selected else 0.0
+            self.progress[i] += (target - self.progress[i]) * min(1.0, dt * 16.0)
+
+        self.grain_offset = (random.randrange(0, 192), random.randrange(0, 192))
+
+    # ------------------------------------------------------------------ #
+    def draw_background(self):
+        screen = self.screen
+        w, h = screen.get_size()
+        screen.blit(self.background, (0, 0))
+        for blob in self.fog:
+            blob.draw(screen, self.time)
+
+        dust_layer = pygame.Surface((w, h), pygame.SRCALPHA)
+        for d in self.dust:
+            pygame.draw.circle(dust_layer, (210, 205, 190, d.alpha),
+                               (int(d.x), int(d.y)), d.size)
+        screen.blit(dust_layer, (0, 0))
+
+        ox, oy = self.grain_offset
+        gw, gh = self.grain.get_size()
+        for ty in range(-oy, h, gh):
+            for tx in range(-ox, w, gw):
+                screen.blit(self.grain, (tx, ty))
+
+        screen.blit(self.scanlines, (0, 0))
+        screen.blit(self.vignette, (0, 0))
+
+    def draw_header(self):
+        screen = self.screen
+        w, _ = screen.get_size()
+        pad = self.pad
+        cy = self.top_h // 2
+
+        logo = render_spaced(self.font_logo, "ESCAPE FROM TARKOV", ACCENT_HI, 4)
+        screen.blit(logo, (pad, cy - logo.get_height() // 2))
+        tag_rect = pygame.Rect(pad + logo.get_width() + 14, cy - 12, 40, 24)
+        pygame.draw.rect(screen, ACCENT, tag_rect, border_radius=2)
+        tag = render_spaced(self.font_small_bold, "2D", (18, 18, 16), 1)
+        screen.blit(tag, (tag_rect.centerx - tag.get_width() // 2,
+                          tag_rect.centery - tag.get_height() // 2))
+
+        back = render_spaced(self.font_tiny, "ESC — НАЗАД В МЕНЮ", TEXT_DIM, 1)
+        screen.blit(back, (w - pad - back.get_width(), cy - back.get_height() // 2))
+        pygame.draw.line(screen, LINE, (pad, self.top_h), (w - pad, self.top_h), 1)
+
+    # ------------------------------------------------------------------ #
+    def draw_cards(self):
+        screen = self.screen
+        title = render_spaced(self.font_title, "ВЫБОР ЛОКАЦИИ", ACCENT_HI, 3)
+        screen.blit(title, (self.pad, self.top_h + 34))
+        sub = render_spaced(self.font_tiny, "ПЕРВЫЙ РЕЙД • СЕКТОР ТАРКОВ", TEXT_FAINT, 2)
+        screen.blit(sub, (self.pad, self.top_h + 66))
+
+        for i, (loc, rect) in enumerate(zip(self.LOCATIONS, self.card_rects)):
+            p = self.progress[i]
+            available = loc["available"]
+
+            panel_s = pygame.Surface(rect.size, pygame.SRCALPHA)
+            panel_s.fill((22, 22, 19, int(120 + 70 * p)))
+            screen.blit(panel_s, rect.topleft)
+            pygame.draw.rect(screen, LINE, rect, 1)
+
+            bar_h = int(rect.h * (0.35 + 0.65 * p))
+            bar = pygame.Rect(rect.x, rect.y + (rect.h - bar_h) // 2,
+                              int(3 + 3 * p), bar_h)
+            bar_color = lerp_color(LINE, ACCENT_HI if available else (110, 106, 96), p)
+            pygame.draw.rect(screen, bar_color, bar)
+
+            if p > 0.01:
+                hl = pygame.Surface(rect.size, pygame.SRCALPHA)
+                hl.fill((255, 240, 200, int(12 * p)))
+                screen.blit(hl, rect.topleft)
+
+            name_color = lerp_color(TEXT_DIM if available else TEXT_FAINT,
+                                    ACCENT_HI if available else TEXT_DIM, p)
+            name = render_spaced(self.font_card, loc["name"], name_color, 2)
+            screen.blit(name, (rect.x + 22, rect.y + 12))
+
+            sub_line = self.font_tiny.render(loc["sub"], True, TEXT_FAINT)
+            screen.blit(sub_line, (rect.x + 22, rect.y + 40))
+
+            threat = self.font_tiny.render("УГРОЗА: " + loc["threat"], True,
+                                           TEXT_DIM if available else TEXT_FAINT)
+            screen.blit(threat, (rect.x + 22, rect.y + 55))
+
+            status_text = "ДОСТУПНО" if available else "ЗАКРЫТО"
+            status_color = C_GREEN if available else TEXT_FAINT
+            status = render_spaced(self.font_small_bold, status_text, status_color, 1)
+            screen.blit(status, (rect.right - 18 - status.get_width(), rect.y + 14))
+
+            if available:
+                players = self.font_tiny.render("ИГРОКОВ: 1-4", True, TEXT_FAINT)
+                screen.blit(players, (rect.right - 18 - players.get_width(),
+                                      rect.y + 44))
+
+    # ------------------------------------------------------------------ #
+    def draw_preview(self):
+        screen = self.screen
+        r = self.preview_rect
+        panel_s = pygame.Surface(r.size, pygame.SRCALPHA)
+        panel_s.fill((22, 22, 19, 150))
+        screen.blit(panel_s, r.topleft)
+        pygame.draw.rect(screen, LINE, r, 1)
+
+        title = render_spaced(self.font_tiny, "СХЕМА ЛОКАЦИИ", ACCENT, 3)
+        screen.blit(title, (r.x + 18, r.y + 14))
+        name = render_spaced(self.font_title, "ЗАВОД", TEXT, 3)
+        screen.blit(name, (r.x + 18, r.y + 32))
+
+        scale = min((r.w - 40) / 72.0, (r.h - 120) / 52.0)
+        ox = r.x + (r.w - 72 * scale) / 2
+        oy = r.y + 88
+
+        # проходы
+        for (x, y, w, h) in self.CORRIDORS:
+            pygame.draw.rect(screen, (52, 52, 47),
+                             (ox + x * scale, oy + y * scale, w * scale, h * scale))
+
+        # помещения
+        for (x, y, w, h, label, is_exit) in self.ROOMS:
+            rect = pygame.Rect(ox + x * scale, oy + y * scale, w * scale, h * scale)
+            if is_exit:
+                fill = (32, 58, 40)
+                border = C_GREEN
+            else:
+                fill = (58, 58, 53)
+                border = (98, 96, 86)
+            pygame.draw.rect(screen, fill, rect)
+            pygame.draw.rect(screen, border, rect, 1)
+            if label:
+                font = self.font_tiny if scale < 4.5 else self.font_small
+                text = font.render(label, True, C_GREEN if is_exit else TEXT_DIM)
+                screen.blit(text, (rect.centerx - text.get_width() // 2,
+                                   rect.centery - text.get_height() // 2))
+
+        # точка входа
+        sx = ox + 10 * scale
+        sy = oy + 26 * scale
+        pygame.draw.circle(screen, ACCENT_HI, (int(sx), int(sy)), 4)
+        pygame.draw.circle(screen, ACCENT_HI, (int(sx), int(sy)), 8, 1)
+        entry = self.font_tiny.render("ВЫ", True, ACCENT_HI)
+        screen.blit(entry, (sx + 10, sy - 6))
+
+        # легенда
+        ly = r.bottom - 34
+        pygame.draw.circle(screen, C_GREEN, (r.x + 24, ly + 5), 4)
+        screen.blit(self.font_tiny.render("ВЫХОД", True, TEXT_DIM), (r.x + 34, ly - 2))
+        pygame.draw.circle(screen, ACCENT_HI, (r.x + 104, ly + 5), 4)
+        screen.blit(self.font_tiny.render("ВЫ", True, TEXT_DIM), (r.x + 114, ly - 2))
+        note = self.font_tiny.render("5 СЕК. В ЗОНЕ ВЫХОДА", True, TEXT_FAINT)
+        screen.blit(note, (r.right - 18 - note.get_width(), ly - 2))
+
+    # ------------------------------------------------------------------ #
+    def draw_footer(self):
+        screen = self.screen
+        w, h = screen.get_size()
+        y = h - self.bottom_h
+        pygame.draw.line(screen, LINE, (self.pad, y), (w - self.pad, y), 1)
+
+        cy = y + self.bottom_h // 2
+        left = self.font_tiny.render("ВЕРСИЯ 0.1.0   |   СБОРКА 2D", True, TEXT_FAINT)
+        screen.blit(left, (self.pad, cy - left.get_height() // 2))
+
+        hint = render_spaced(
+            self.font_tiny,
+            "W/S  ВЫБОР    ENTER  НАЧАТЬ РЕЙД    ESC  НАЗАД",
+            TEXT_FAINT, 1)
+        screen.blit(hint, (w - self.pad - hint.get_width(), cy - hint.get_height() // 2))
+
+        if self.toast_timer > 0 and self.toast_text:
+            alpha = 255 if self.toast_timer > 0.5 else int(255 * (self.toast_timer / 0.5))
+            toast = render_spaced(self.font_small_bold, ">> " + self.toast_text,
+                                  ACCENT_HI, 1)
+            toast.set_alpha(alpha)
+            screen.blit(toast, (self.pad, y - 34))
+
+    # ------------------------------------------------------------------ #
+    def draw(self):
+        self.draw_background()
+        self.draw_header()
+        self.draw_cards()
+        self.draw_preview()
+        self.draw_footer()
+
+        if self.intro > 0:
+            fade = pygame.Surface(self.screen.get_size())
+            fade.fill((0, 0, 0))
+            fade.set_alpha(int(255 * (self.intro ** 1.5)))
+            self.screen.blit(fade, (0, 0))
+
+        pygame.display.flip()
+
+    # ------------------------------------------------------------------ #
+    def run(self):
+        while self.running:
+            dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
+            for event in pygame.event.get():
+                self.handle_event(event)
+            self._layout()
+            self.update(dt)
+            self.draw()
+        return self.result
+
+
+def main():
+    while True:
+        menu = MainMenu()
+        action = menu.run()
+        if action != "play":
+            break
+
+        selector = LocationSelect()
+        location = selector.run()
+        if location == "factory":
+            from game import FactoryRaid
+            FactoryRaid().run()
+
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()
