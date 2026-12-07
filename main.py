@@ -26,6 +26,8 @@ except ImportError:  # pragma: no cover
     print("Pygame не установлен. Выполните: pip install pygame")
     raise SystemExit(1)
 
+import inventory
+
 
 # --------------------------------------------------------------------------- #
 #  Палитра и константы
@@ -43,6 +45,8 @@ PANEL = (22, 22, 19)
 DANGER = (158, 74, 60)
 C_GREEN = (104, 186, 118)
 C_RED = (196, 74, 60)
+C_DIM = TEXT_DIM
+C_FAINT = TEXT_FAINT
 
 START_SIZE = (1280, 720)
 FPS = 60
@@ -236,7 +240,7 @@ class MainMenu:
 
         self.buttons = [
             MenuButton("ИГРАТЬ", "play", "ВЫБОР КАРТЫ И РЕЖИМА"),
-            MenuButton("УБЕЖИЩЕ", "hideout", "УЛУЧШЕНИЯ И ПРОИЗВОДСТВО"),
+            MenuButton("СХРОН", "stash", "ЛИЧНЫЕ ВЕЩИ И СНАРЯЖЕНИЕ"),
             MenuButton("ПЕРСОНАЖ", "character", "СНАРЯЖЕНИЕ И НАВЫКИ"),
             MenuButton("ТОРГОВЛЯ", "trading", "БАРАХОЛКА И ТОРГОВЦЫ"),
             MenuButton("КАРТЫ", "maps", "ПЛАНИРОВАНИЕ РЕЙДА"),
@@ -316,8 +320,8 @@ class MainMenu:
             self.result = "quit"
             self.running = False
             return
-        if action == "play":
-            self.result = "play"
+        if action in ("play", "stash"):
+            self.result = action
             self.running = False
             return
         messages = {
@@ -1045,12 +1049,427 @@ class LocationSelect:
         return self.result
 
 
+# --------------------------------------------------------------------------- #
+#  Экран схрона (личный сейф с сеточным инвентарём)
+# --------------------------------------------------------------------------- #
+class StashScreen:
+    """Схрон в стиле Tarkov: сетка ячеек, перетаскивание, сохранение в JSON."""
+
+    DEFAULTS = [
+        "АК-74Н", "Аптечка", "Бинт", "Бинт", "Патроны 5.45x39",
+        "Доллары", "Ключ от офиса", "Магазин 5.45",
+        "Броня 6Б13", "Шлем 6Б47", "Рюкзак «Беркут»", "ПП-19 «Витязь»",
+    ]
+    DEFAULT_EQUIPMENT = {"weapon": "АК-74Н", "armor": "Броня 6Б13"}
+
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_caption("ESCAPE FROM TARKOV 2D — СХРОН")
+        self.screen = pygame.display.set_mode(START_SIZE, pygame.RESIZABLE)
+        self.clock = pygame.time.Clock()
+
+        self.font_logo = load_font(26, bold=True)
+        self.font_title = load_font(24, bold=True)
+        self.font_med = load_font(20, bold=True)
+        self.font_small = load_font(14)
+        self.font_small_bold = load_font(14, bold=True)
+        self.font_tiny = load_font(11)
+        self.font_mono = pygame.font.SysFont("consolas", 13)
+
+        self.profile = inventory.Profile()
+        self.profile.load(defaults_items=self.DEFAULTS,
+                          defaults_equipment=self.DEFAULT_EQUIPMENT)
+        self.grid = self.profile.stash
+        self.equipment = self.profile.equipment
+        self.slot_cells = {}
+
+        self.drag_item = None
+        self.drag_off = (0, 0)
+        self.drag_source = None
+        self.drag_cell = inventory.SLOT_CELL
+        self.hover = None
+        self.running = True
+        self.time = 0.0
+        self.intro = 1.0
+        self.toast_text = ""
+        self.toast_timer = 0.0
+
+        self.glow = make_radial(256)
+        self._build_layers()
+        self._spawn_particles()
+
+    # ------------------------------------------------------------------ #
+    def _build_layers(self):
+        size = self.screen.get_size()
+        self.background = make_gradient(size)
+        self.vignette = make_vignette(size)
+        self.scanlines = make_scanlines(size)
+        self.grain = make_grain()
+        self.grain_offset = (0, 0)
+
+    def _spawn_particles(self):
+        w, h = self.screen.get_size()
+        self.dust = [Dust(w, h) for _ in range(70)]
+        self.fog = [FogBlob(w, h, self.glow) for _ in range(6)]
+
+    def _toast(self, text, duration=2.0):
+        self.toast_text = text
+        self.toast_timer = duration
+
+    # ------------------------------------------------------------------ #
+    def _layout(self):
+        w, h = self.screen.get_size()
+        self.pad = 56
+        self.top_h = 66
+        self.bottom_h = 46
+
+        self.grid.rect.topleft = (self.pad + 20, self.top_h + 108)
+
+        cell = inventory.SLOT_CELL
+        self.doll_rect = pygame.Rect(self.grid.rect.right + 30,
+                                     self.top_h + 108, 250, self.grid.rect.h)
+        bx = self.doll_rect.x + 26
+        by = self.doll_rect.y + 46
+        self.slot_cells = {
+            "weapon": pygame.Rect(bx, by, 4 * cell, 2 * cell),
+            "armor": pygame.Rect(bx, by + 2 * cell + 16, 2 * cell, 2 * cell),
+            "helmet": pygame.Rect(bx + 2 * cell + 16, by + 2 * cell + 16,
+                                  2 * cell, 2 * cell),
+            "backpack": pygame.Rect(bx, by + 4 * cell + 32, 3 * cell, 2 * cell),
+        }
+        gx = self.doll_rect.right + 30
+        self.info_rect = pygame.Rect(gx, self.top_h + 108,
+                                     max(280, w - gx - self.pad), self.grid.rect.h)
+        self.btn_sort = pygame.Rect(self.info_rect.x + 20,
+                                    self.info_rect.bottom - 104,
+                                    self.info_rect.w - 40, 38)
+        self.btn_back = pygame.Rect(self.info_rect.x + 20,
+                                    self.info_rect.bottom - 56,
+                                    self.info_rect.w - 40, 38)
+
+    # ------------------------------------------------------------------ #
+    def _sort(self):
+        self.grid.sort()
+        self.profile.save()
+        self._toast("СХРОН ОТСОРТИРОВАН")
+
+    # ------------------------------------------------------------------ #
+    def _pick(self, pos):
+        for key, rect in self.slot_cells.items():
+            if rect.collidepoint(pos) and self.equipment.get(key):
+                item = inventory.make_item(self.equipment[key])
+                return (item, (pos[0] - rect.x, pos[1] - rect.y),
+                        ("slot", key), inventory.SLOT_CELL)
+        if self.grid.rect.collidepoint(pos):
+            item, off = inventory.begin_drag(self.grid, pos)
+            if item is not None:
+                return item, off, ("stash", None), self.grid.cell
+        return None, None, None, 0
+
+    def _drop(self, pos):
+        item = self.drag_item
+        source = self.drag_source
+        cats = {k: c for k, _, c in inventory.EQUIP_SLOTS}
+
+        for key, rect in self.slot_cells.items():
+            if not rect.collidepoint(pos):
+                continue
+            if item["category"] not in cats[key]:
+                self._toast("НЕПОДХОДЯЩИЙ СЛОТ")
+                return
+            old = self.equipment.get(key)
+            if old and self.grid.add(old) is None:
+                self._toast("НЕТ МЕСТА В СХРОНЕ")
+                return
+            if source[0] == "stash":
+                self.grid.remove(item)
+            else:
+                self.equipment[source[1]] = None
+            self.equipment[key] = item["name"]
+            self.profile.save()
+            self._toast("ЭКИПИРОВАНО: " + item["name"])
+            return
+
+        if source[0] == "slot":
+            if self.grid.rect.collidepoint(pos):
+                cell = self.grid.cell
+                cx = int(round((pos[0] - item["w"] * cell / 2 - self.grid.rect.x) / cell))
+                cy = int(round((pos[1] - item["h"] * cell / 2 - self.grid.rect.y) / cell))
+                if self.grid.can_place(item, cx, cy):
+                    item["x"], item["y"] = cx, cy
+                    self.grid.items.append(item)
+                    self.equipment[source[1]] = None
+                    self.profile.save()
+                    self._toast("СНЯТО В СХРОН")
+                else:
+                    self._toast("НЕТ МЕСТА")
+            return
+
+        if inventory.finish_drag(self.grid, item, self.drag_off, pos):
+            self.profile.save()
+
+    def handle_event(self, event):
+        if event.type == pygame.QUIT:
+            self.running = False
+        elif event.type == pygame.VIDEORESIZE:
+            self.screen = pygame.display.set_mode(
+                (max(960, event.w), max(600, event.h)), pygame.RESIZABLE
+            )
+            self._build_layers()
+            self._spawn_particles()
+        elif event.type == pygame.MOUSEMOTION:
+            if self.grid.rect.collidepoint(event.pos):
+                self.hover = self.grid.item_at(event.pos)
+            else:
+                self.hover = None
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if self.btn_sort.collidepoint(event.pos):
+                self._sort()
+            elif self.btn_back.collidepoint(event.pos):
+                self.running = False
+            else:
+                item, off, source, cell = self._pick(event.pos)
+                if item is not None:
+                    self.drag_item = item
+                    self.drag_off = off
+                    self.drag_source = source
+                    self.drag_cell = cell
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            if self.drag_item is not None:
+                self._drop(event.pos)
+                self.drag_item = None
+                self.drag_source = None
+        elif event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                self.running = False
+            elif event.key == pygame.K_s:
+                self._sort()
+
+    # ------------------------------------------------------------------ #
+    def update(self, dt):
+        self.time += dt
+        if self.intro > 0:
+            self.intro = max(0.0, self.intro - dt / 1.0)
+        if self.toast_timer > 0:
+            self.toast_timer = max(0.0, self.toast_timer - dt)
+
+        w, h = self.screen.get_size()
+        for d in self.dust:
+            d.update(dt, w, h, self.time)
+        self.grain_offset = (random.randrange(0, 192), random.randrange(0, 192))
+
+    # ------------------------------------------------------------------ #
+    def draw_background(self):
+        screen = self.screen
+        w, h = screen.get_size()
+        screen.blit(self.background, (0, 0))
+        for blob in self.fog:
+            blob.draw(screen, self.time)
+
+        dust_layer = pygame.Surface((w, h), pygame.SRCALPHA)
+        for d in self.dust:
+            pygame.draw.circle(dust_layer, (210, 205, 190, d.alpha),
+                               (int(d.x), int(d.y)), d.size)
+        screen.blit(dust_layer, (0, 0))
+
+        ox, oy = self.grain_offset
+        gw, gh = self.grain.get_size()
+        for ty in range(-oy, h, gh):
+            for tx in range(-ox, w, gw):
+                screen.blit(self.grain, (tx, ty))
+
+        screen.blit(self.scanlines, (0, 0))
+        screen.blit(self.vignette, (0, 0))
+
+    def draw_header(self):
+        screen = self.screen
+        w, _ = screen.get_size()
+        cy = self.top_h // 2
+        logo = render_spaced(self.font_logo, "ESCAPE FROM TARKOV", ACCENT_HI, 4)
+        screen.blit(logo, (self.pad, cy - logo.get_height() // 2))
+        tag_rect = pygame.Rect(self.pad + logo.get_width() + 14, cy - 12, 40, 24)
+        pygame.draw.rect(screen, ACCENT, tag_rect, border_radius=2)
+        tag = render_spaced(self.font_small_bold, "2D", (18, 18, 16), 1)
+        screen.blit(tag, (tag_rect.centerx - tag.get_width() // 2,
+                          tag_rect.centery - tag.get_height() // 2))
+        back = render_spaced(self.font_tiny, "ESC — В МЕНЮ", TEXT_DIM, 1)
+        screen.blit(back, (w - self.pad - back.get_width(),
+                           cy - back.get_height() // 2))
+        pygame.draw.line(screen, LINE, (self.pad, self.top_h), (w - self.pad, self.top_h), 1)
+
+    # ------------------------------------------------------------------ #
+    def draw_stash(self):
+        screen = self.screen
+        title = render_spaced(self.font_title, "СХРОН", ACCENT_HI, 3)
+        screen.blit(title, (self.pad, self.top_h + 30))
+        sub = render_spaced(self.font_tiny,
+                            f"ЛИЧНЫЙ СЕЙФ • {len(self.grid.items)} ПРЕДМЕТОВ",
+                            TEXT_FAINT, 2)
+        screen.blit(sub, (self.pad, self.top_h + 64))
+
+        inventory.draw_grid(screen, self.grid, self.font_tiny,
+                            drag_item=self.drag_item, hover_item=self.hover)
+
+        self._draw_doll()
+
+        # панель информации
+        r = self.info_rect
+        panel_s = pygame.Surface(r.size, pygame.SRCALPHA)
+        panel_s.fill((22, 22, 19, 160))
+        screen.blit(panel_s, r.topleft)
+        pygame.draw.rect(screen, LINE, r, 1)
+        pygame.draw.rect(screen, ACCENT, (r.x, r.y, 3, r.h))
+
+        screen.blit(render_spaced(self.font_small_bold, "ИНФОРМАЦИЯ", ACCENT, 2),
+                    (r.x + 20, r.y + 18))
+
+        total = f"{self.grid.total_value():,} ₽".replace(",", " ")
+        screen.blit(self.font_tiny.render("СТОИМОСТЬ СХРОНА", True, C_FAINT),
+                    (r.x + 20, r.y + 46))
+        screen.blit(self.font_med.render(total, True, ACCENT_HI), (r.x + 20, r.y + 62))
+
+        pygame.draw.line(screen, LINE, (r.x + 20, r.y + 100), (r.right - 20, r.y + 100), 1)
+
+        if self.hover is not None:
+            item = self.hover
+            screen.blit(self.font_small_bold.render(item["name"], True, TEXT),
+                        (r.x + 20, r.y + 116))
+            screen.blit(self.font_tiny.render(
+                f"РАЗМЕР: {item['w']}x{item['h']}", True, C_DIM), (r.x + 20, r.y + 140))
+            price = f"{item['value']:,} ₽".replace(",", " ")
+            screen.blit(self.font_tiny.render("ЦЕНА: " + price, True, ACCENT_HI),
+                        (r.x + 20, r.y + 156))
+            screen.blit(self.font_tiny.render(
+                f"ЗАНИМАЕТ {item['w'] * item['h']} ЯЧЕЕК", True, C_FAINT),
+                (r.x + 20, r.y + 172))
+        else:
+            screen.blit(self.font_tiny.render("НАВЕДИТЕ НА ПРЕДМЕТ", True, C_FAINT),
+                        (r.x + 20, r.y + 120))
+            screen.blit(self.font_tiny.render("ЧТОБЫ УВИДЕТЬ ДАННЫЕ", True, C_FAINT),
+                        (r.x + 20, r.y + 136))
+
+        # кнопки
+        self._draw_button(self.btn_sort, "СОРТИРОВАТЬ", "S")
+        self._draw_button(self.btn_back, "В МЕНЮ", "ESC")
+
+        if self.drag_item is not None:
+            mx, my = pygame.mouse.get_pos()
+            inventory.draw_ghost(screen, self.drag_item,
+                                 (mx - self.drag_off[0], my - self.drag_off[1]),
+                                 self.drag_cell, self.font_tiny)
+
+    # ------------------------------------------------------------------ #
+    def _draw_doll(self):
+        screen = self.screen
+        r = self.doll_rect
+        panel_s = pygame.Surface(r.size, pygame.SRCALPHA)
+        panel_s.fill((20, 20, 17, 165))
+        screen.blit(panel_s, r.topleft)
+        pygame.draw.rect(screen, LINE, r, 1)
+        screen.blit(render_spaced(self.font_small_bold, "ПЕРСОНАЖ", ACCENT, 2),
+                    (r.x + 16, r.y + 14))
+
+        # силуэт оперативника
+        body = pygame.Surface(r.size, pygame.SRCALPHA)
+        cx = r.w // 2
+        pygame.draw.circle(body, (46, 46, 42, 120), (cx, 116), 22)
+        pygame.draw.rect(body, (46, 46, 42, 120), (cx - 26, 142, 52, 100))
+        pygame.draw.rect(body, (46, 46, 42, 120), (cx - 40, 146, 14, 76))
+        pygame.draw.rect(body, (46, 46, 42, 120), (cx + 26, 146, 14, 76))
+        screen.blit(body, r.topleft)
+
+        cats = {k: c for k, _, c in inventory.EQUIP_SLOTS}
+        mouse = pygame.mouse.get_pos()
+        dragging_slot = (self.drag_source[1]
+                         if self.drag_source and self.drag_source[0] == "slot"
+                         else None)
+
+        for key, label, _ in inventory.EQUIP_SLOTS:
+            rect = self.slot_cells[key]
+            pygame.draw.rect(screen, (26, 26, 22), rect)
+            compatible = (self.drag_item is not None
+                          and self.drag_item["category"] in cats[key]
+                          and rect.collidepoint(mouse))
+            pygame.draw.rect(screen, C_GREEN if compatible else LINE, rect, 1)
+            lbl = self.font_tiny.render(label, True, C_FAINT)
+            screen.blit(lbl, (rect.x, rect.y - 13))
+
+            name = self.equipment.get(key)
+            if name and key != dragging_slot:
+                inventory.draw_item(screen, inventory.make_item(name),
+                                    rect, self.font_tiny)
+
+    def _draw_button(self, rect, label, key):
+        screen = self.screen
+        mouse = pygame.mouse.get_pos()
+        hot = rect.collidepoint(mouse)
+        pygame.draw.rect(screen, (30, 30, 26) if not hot else (44, 42, 34), rect)
+        pygame.draw.rect(screen, ACCENT_HI if hot else LINE, rect, 1)
+        text = render_spaced(self.font_small_bold, label, ACCENT_HI if hot else TEXT, 2)
+        screen.blit(text, (rect.centerx - text.get_width() // 2,
+                           rect.centery - text.get_height() // 2))
+        hint = self.font_tiny.render(key, True, C_FAINT)
+        screen.blit(hint, (rect.right - 12 - hint.get_width(),
+                           rect.centery - hint.get_height() // 2))
+
+    def draw_footer(self):
+        screen = self.screen
+        w, h = screen.get_size()
+        y = h - self.bottom_h
+        pygame.draw.line(screen, LINE, (self.pad, y), (w - self.pad, y), 1)
+        cy = y + self.bottom_h // 2
+        left = self.font_tiny.render("СХРОН СОХРАНЯЕТСЯ АВТОМАТИЧЕСКИ", True, TEXT_FAINT)
+        screen.blit(left, (self.pad, cy - left.get_height() // 2))
+        hint = render_spaced(self.font_tiny,
+                             "ЛКМ — ПЕРЕТАЩИТЬ    S — СОРТИРОВАТЬ    ESC — В МЕНЮ",
+                             TEXT_FAINT, 1)
+        screen.blit(hint, (w - self.pad - hint.get_width(),
+                           cy - hint.get_height() // 2))
+
+        if self.toast_timer > 0 and self.toast_text:
+            alpha = 255 if self.toast_timer > 0.5 else int(255 * (self.toast_timer / 0.5))
+            toast = render_spaced(self.font_small_bold, ">> " + self.toast_text,
+                                  ACCENT_HI, 1)
+            toast.set_alpha(alpha)
+            screen.blit(toast, (self.pad, y - 34))
+
+    # ------------------------------------------------------------------ #
+    def draw(self):
+        self.draw_background()
+        self.draw_header()
+        self.draw_stash()
+        self.draw_footer()
+
+        if self.intro > 0:
+            fade = pygame.Surface(self.screen.get_size())
+            fade.fill((0, 0, 0))
+            fade.set_alpha(int(255 * (self.intro ** 1.5)))
+            self.screen.blit(fade, (0, 0))
+
+        pygame.display.flip()
+
+    # ------------------------------------------------------------------ #
+    def run(self):
+        while self.running:
+            dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
+            for event in pygame.event.get():
+                self.handle_event(event)
+            self._layout()
+            self.update(dt)
+            self.draw()
+        self.profile.save()
+
+
 def main():
     while True:
         menu = MainMenu()
         action = menu.run()
-        if action != "play":
+        if action not in ("play", "stash"):
             break
+
+        if action == "stash":
+            StashScreen().run()
+            continue
 
         selector = LocationSelect()
         location = selector.run()
