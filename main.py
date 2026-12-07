@@ -15,6 +15,7 @@ Escape from Tarkov 2D — главное меню.
 
 from __future__ import annotations
 
+from pathlib import Path
 import datetime
 import math
 import random
@@ -27,6 +28,8 @@ except ImportError:  # pragma: no cover
     raise SystemExit(1)
 
 import inventory
+from characters import ASSETS, HEROES
+from factory_layout import ENTRY, GRID_SIZE, LEVEL_NAMES, PLANS, STAIRS
 
 
 # --------------------------------------------------------------------------- #
@@ -241,7 +244,7 @@ class MainMenu:
         self.buttons = [
             MenuButton("ИГРАТЬ", "play", "ВЫБОР КАРТЫ И РЕЖИМА"),
             MenuButton("СХРОН", "stash", "ЛИЧНЫЕ ВЕЩИ И СНАРЯЖЕНИЕ"),
-            MenuButton("ПЕРСОНАЖ", "character", "СНАРЯЖЕНИЕ И НАВЫКИ"),
+            MenuButton("ПЕРСОНАЖ", "character", "ВЫБОР ОПЕРАТИВНИКА"),
             MenuButton("ТОРГОВЛЯ", "trading", "БАРАХОЛКА И ТОРГОВЦЫ"),
             MenuButton("КАРТЫ", "maps", "ПЛАНИРОВАНИЕ РЕЙДА"),
             MenuButton("НАСТРОЙКИ", "settings", "ГРАФИКА, ЗВУК, УПРАВЛЕНИЕ"),
@@ -252,8 +255,18 @@ class MainMenu:
         self.result = None
 
         # профиль
-        self.nickname = "NIGHT_HUNTER"
-        self.faction = "USEC"
+        self.profile = inventory.Profile()
+        self.profile.load()
+        hero = HEROES.get(self.profile.hero_id)
+        self.nickname = hero.callsign if hero else "ПОЗЫВНОЙ"
+        self.faction = hero.name if hero else "Выберите героя"
+        self.avatar = None
+        if hero:
+            portrait = pygame.image.load(ASSETS / hero.portrait).convert()
+            w, h = portrait.get_size()
+            side = min(w, round(h * .60))
+            crop = portrait.subsurface(((w-side)//2, 0, side, side))
+            self.avatar = pygame.transform.smoothscale(crop, (76, 76))
         self.level = 42
         self.xp = 0.62
 
@@ -276,6 +289,7 @@ class MainMenu:
         self.fog = []
         self._build_layers()
         self._spawn_particles()
+        self._layout()
 
     # ------------------------------------------------------------------ #
     def _build_layers(self):
@@ -320,13 +334,12 @@ class MainMenu:
             self.result = "quit"
             self.running = False
             return
-        if action in ("play", "stash"):
+        if action in ("play", "stash", "character"):
             self.result = action
             self.running = False
             return
         messages = {
             "hideout": "ПЕРЕХОД В УБЕЖИЩЕ...",
-            "character": "ОТКРЫТИЕ ПРОФИЛЯ...",
             "trading": "ПОДКЛЮЧЕНИЕ К БАРАХОЛКЕ...",
             "maps": "ЗАГРУЗКА КАРТ...",
             "settings": "ОТКРЫТИЕ НАСТРОЕК...",
@@ -348,6 +361,7 @@ class MainMenu:
             )
             self._build_layers()
             self._spawn_particles()
+            self._layout()
             return
 
         if event.type == pygame.MOUSEMOTION:
@@ -384,6 +398,7 @@ class MainMenu:
             self.screen = pygame.display.set_mode(START_SIZE, pygame.RESIZABLE)
         self._build_layers()
         self._spawn_particles()
+        self._layout()
 
     # ------------------------------------------------------------------ #
     def update(self, dt):
@@ -511,9 +526,11 @@ class MainMenu:
         av = pygame.Rect(r.x + 16, r.y + 16, 76, 76)
         pygame.draw.rect(screen, (28, 28, 24), av)
         pygame.draw.rect(screen, ACCENT, av, 1)
-        mono = render_spaced(self.font_logo, self.nickname[0], ACCENT_HI, 0)
-        screen.blit(mono, (av.centerx - mono.get_width() // 2,
-                           av.centery - mono.get_height() // 2))
+        if self.avatar:
+            screen.blit(self.avatar, av)
+        else:
+            mono = self.font_logo.render("—", True, ACCENT_HI)
+            screen.blit(mono, mono.get_rect(center=av.center))
 
         # бейдж уровня
         badge = pygame.Rect(av.right - 18, av.bottom - 14, 34, 20)
@@ -529,9 +546,6 @@ class MainMenu:
 
         faction = self.font_small_bold.render(self.faction, True, ACCENT)
         screen.blit(faction, (tx, r.y + 46))
-
-        status = self.font_tiny.render("СТАТУС: В СЕТИ", True, TEXT_FAINT)
-        screen.blit(status, (tx + faction.get_width() + 12, r.y + 48))
 
         # опыт
         bar = pygame.Rect(tx, r.y + 76, r.width - (tx - r.x) - 18, 5)
@@ -690,7 +704,6 @@ class MainMenu:
             for event in pygame.event.get():
                 self.handle_event(event)
 
-            self._layout()
             self.update(dt)
             self.draw()
 
@@ -700,11 +713,118 @@ class MainMenu:
 # --------------------------------------------------------------------------- #
 #  Экран выбора локации
 # --------------------------------------------------------------------------- #
+class CharacterSelect:
+    def __init__(self):
+        self.screen = pygame.display.get_surface()
+        self.profile = inventory.Profile()
+        if Path(inventory.STASH_PATH).is_file():
+            self.profile.load()
+        else:
+            self.profile.load(StashScreen.DEFAULTS, StashScreen.DEFAULT_EQUIPMENT)
+        self.ids = tuple(HEROES)
+        self.selected = self.ids.index(self.profile.hero_id) if self.profile.hero_id else 0
+        self.portraits = [pygame.image.load(ASSETS / HEROES[key].portrait).convert() for key in self.ids]
+        self.title = load_font(34, True)
+        self.heading = load_font(28, True)
+        self.body = load_font(17)
+        self.small = load_font(14, True)
+        self.clock = pygame.time.Clock()
+        self.running = True
+        self.result = None
+        self.error = ""
+        self.layout()
+
+    def layout(self):
+        w, h = self.screen.get_size()
+        width = min(w-96, 1060)
+        left = (w-width)//2
+        gap = 22
+        card_w = (width-gap)//2
+        self.cards = [pygame.Rect(left+i*(card_w+gap), 116, card_w, h-222) for i in range(2)]
+        self.confirm = pygame.Rect(left+width-220, h-78, 220, 47)
+        self.back = pygame.Rect(left, h-78, 130, 47)
+        self.photos = []
+        for rect, portrait in zip(self.cards, self.portraits):
+            target = (rect.w-4, rect.h-84)
+            # Кадрируем по верхней части портрета, сохраняя лицо при изменении окна.
+            factor = max(target[0]/portrait.get_width(), target[1]/portrait.get_height())
+            size = (round(portrait.get_width()*factor), round(portrait.get_height()*factor))
+            photo = pygame.transform.smoothscale(portrait, size)
+            self.photos.append(photo.subsurface(((size[0]-target[0])//2, 0, *target)))
+
+    def accept(self):
+        self.profile.hero_id = self.ids[self.selected]
+        if self.profile.save():
+            self.result = self.profile.hero_id
+            self.running = False
+        else:
+            self.error = "Не удалось записать профиль"
+
+    def handle_event(self, event):
+        if event.type == pygame.QUIT:
+            self.result = "quit"
+            self.running = False
+        elif event.type == pygame.VIDEORESIZE:
+            self.screen = pygame.display.set_mode((max(960,event.w), max(600,event.h)), pygame.RESIZABLE)
+            self.layout()
+        elif event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                self.running = False
+            elif event.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_a, pygame.K_d, pygame.K_TAB):
+                self.selected = 1-self.selected
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                self.accept()
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            for index, card in enumerate(self.cards):
+                if card.collidepoint(event.pos):
+                    self.selected = index
+            if self.confirm.collidepoint(event.pos):
+                self.accept()
+            elif self.back.collidepoint(event.pos):
+                self.running = False
+
+    def draw(self):
+        self.screen.fill((21, 23, 21))
+        left = self.cards[0].left
+        self.screen.blit(self.small.render("ЛИЧНОЕ ДЕЛО", True, ACCENT), (left, 25))
+        self.screen.blit(self.title.render("Выбор оперативника", True, TEXT), (left, 50))
+        for i, (rect, photo, key) in enumerate(zip(self.cards, self.photos, self.ids)):
+            hero = HEROES[key]
+            selected = i == self.selected
+            pygame.draw.rect(self.screen, (34, 36, 31), rect)
+            self.screen.blit(photo, (rect.x+2, rect.y+2))
+            pygame.draw.rect(self.screen, ACCENT_HI if selected else LINE, rect, 2)
+            self.screen.blit(self.heading.render(hero.callsign, True, TEXT), (rect.x+18, rect.bottom-72))
+            subtitle = self.body.render(hero.name + "   /   " + hero.occupation, True, TEXT_DIM)
+            self.screen.blit(subtitle, (rect.x+18, rect.bottom-36))
+            if selected:
+                pygame.draw.rect(self.screen, ACCENT_HI, (rect.right-30,rect.bottom-54,14,14))
+                pygame.draw.lines(self.screen, PANEL, False,
+                                  [(rect.right-28,rect.bottom-47),(rect.right-24,rect.bottom-43),
+                                   (rect.right-18,rect.bottom-51)], 2)
+        for rect, label, color in ((self.confirm,"ВЫБРАТЬ   [ENTER]",ACCENT_HI),(self.back,"НАЗАД",PANEL)):
+            pygame.draw.rect(self.screen,color,rect)
+            pygame.draw.rect(self.screen,ACCENT,rect,1)
+            text = self.small.render(label,True,PANEL if rect == self.confirm else TEXT)
+            self.screen.blit(text,text.get_rect(center=rect.center))
+        if self.error:
+            self.screen.blit(self.small.render(self.error,True,C_RED),(self.back.right+16,self.back.y+14))
+        pygame.display.flip()
+
+    def run(self):
+        while self.running:
+            self.clock.tick(FPS)
+            for event in pygame.event.get():
+                self.handle_event(event)
+            self.draw()
+        return self.result
+
+
 class LocationSelect:
     """Выбор локации перед рейдом (в стиле карты Tarkov)."""
 
     LOCATIONS = [
-        {"name": "ЗАВОД", "sub": "ЦЕХ • СКЛАД • ОФИСЫ • ПОДВАЛ",
+        {"name": "ЗАВОД", "sub": "ЦЕХ • АНТРЕСОЛЬ • МОСТКИ • ТОННЕЛИ",
          "threat": "ВЫСОКАЯ", "available": True},
         {"name": "ТАМОЖНЯ", "sub": "ПОСТ • ОБЩЕЖИТИЕ • САРАИ",
          "threat": "СРЕДНЯЯ", "available": False},
@@ -712,20 +832,6 @@ class LocationSelect:
          "threat": "СРЕДНЯЯ", "available": False},
         {"name": "УЛИЦЫ ТАРКОВА", "sub": "ЦЕНТР ГОРОДА",
          "threat": "КРИТИЧЕСКАЯ", "available": False},
-    ]
-
-    # схема завода в тайлах: (x, y, w, h, подпись, это_выход)
-    ROOMS = [
-        (6, 8, 28, 22, "ЦЕХ", False),
-        (44, 6, 22, 20, "СКЛАД", False),
-        (50, 2, 8, 4, "В0", True),
-        (6, 34, 22, 12, "ОФИСЫ", False),
-        (34, 34, 20, 12, "ПОДВАЛ", False),
-        (58, 36, 10, 8, "В3", True),
-    ]
-    CORRIDORS = [
-        (34, 16, 10, 6), (50, 5, 8, 3), (14, 30, 6, 5),
-        (40, 26, 4, 9), (28, 38, 7, 4), (54, 38, 5, 4),
     ]
 
     def __init__(self):
@@ -742,6 +848,7 @@ class LocationSelect:
         self.font_tiny = load_font(11)
         self.font_mono = pygame.font.SysFont("consolas", 13)
 
+        self.preview_level = "ground"
         self.selected = 0
         self.progress = [0.0] * len(self.LOCATIONS)
         self.running = True
@@ -754,6 +861,7 @@ class LocationSelect:
         self.glow = make_radial(256)
         self._build_layers()
         self._spawn_particles()
+        self._layout()
 
     # ------------------------------------------------------------------ #
     def _build_layers(self):
@@ -809,6 +917,7 @@ class LocationSelect:
             )
             self._build_layers()
             self._spawn_particles()
+            self._layout()
         elif event.type == pygame.MOUSEMOTION:
             for i, rect in enumerate(self.card_rects):
                 if rect.collidepoint(event.pos):
@@ -821,7 +930,10 @@ class LocationSelect:
                     self._select_location()
                     break
         elif event.type == pygame.KEYDOWN:
-            if event.key in (pygame.K_DOWN, pygame.K_s):
+            if event.key == pygame.K_TAB:
+                levels = tuple(PLANS)
+                self.preview_level = levels[(levels.index(self.preview_level) + 1) % len(levels)]
+            elif event.key in (pygame.K_DOWN, pygame.K_s):
                 self.selected = (self.selected + 1) % len(self.LOCATIONS)
             elif event.key in (pygame.K_UP, pygame.K_w):
                 self.selected = (self.selected - 1) % len(self.LOCATIONS)
@@ -954,48 +1066,36 @@ class LocationSelect:
         name = render_spaced(self.font_title, "ЗАВОД", TEXT, 3)
         screen.blit(name, (r.x + 18, r.y + 32))
 
-        scale = min((r.w - 40) / 72.0, (r.h - 120) / 52.0)
-        ox = r.x + (r.w - 72 * scale) / 2
-        oy = r.y + 88
+        plan = PLANS[self.preview_level]
+        caption = self.font_tiny.render(LEVEL_NAMES[self.preview_level] + "    [TAB] ЯРУС", True, ACCENT_HI)
+        screen.blit(caption, (r.x + 18, r.y + 65))
+        gw, gh = GRID_SIZE
+        scale = min((r.w - 40) / gw, (r.h - 118) / gh)
+        ox = r.centerx - gw * scale / 2
+        oy = r.y + 81
 
-        # проходы
-        for (x, y, w, h) in self.CORRIDORS:
-            pygame.draw.rect(screen, (52, 52, 47),
-                             (ox + x * scale, oy + y * scale, w * scale, h * scale))
+        def scaled(x, y, w, h):
+            return pygame.Rect(round(ox+x*scale), round(oy+y*scale),
+                               max(1, round(w*scale)), max(1, round(h*scale)))
 
-        # помещения
-        for (x, y, w, h, label, is_exit) in self.ROOMS:
-            rect = pygame.Rect(ox + x * scale, oy + y * scale, w * scale, h * scale)
-            if is_exit:
-                fill = (32, 58, 40)
-                border = C_GREEN
-            else:
-                fill = (58, 58, 53)
-                border = (98, 96, 86)
-            pygame.draw.rect(screen, fill, rect)
-            pygame.draw.rect(screen, border, rect, 1)
-            if label:
-                font = self.font_tiny if scale < 4.5 else self.font_small
-                text = font.render(label, True, C_GREEN if is_exit else TEXT_DIM)
-                screen.blit(text, (rect.centerx - text.get_width() // 2,
-                                   rect.centery - text.get_height() // 2))
+        for x, y, w, h in plan.passages:
+            pygame.draw.rect(screen, (88, 86, 76), scaled(x,y,w,h))
+        for x,y,w,h,_ in plan.rooms:
+            room = scaled(x,y,w,h)
+            pygame.draw.rect(screen, (86, 88, 77), room)
+            pygame.draw.rect(screen, (128, 125, 105), room, 1)
+        for x,y,w,h,_ in plan.equipment:
+            pygame.draw.rect(screen, (43, 47, 42), scaled(x,y,w,h))
+        for x,y,w,h,_ in plan.exits:
+            pygame.draw.rect(screen, C_GREEN, scaled(x,y,w,h))
+        for lower, upper, x, y in STAIRS:
+            if self.preview_level in (lower, upper):
+                pygame.draw.circle(screen, (111, 201, 213), scaled(x,y,1,1).center, 3)
+        if self.preview_level == "ground":
+            pygame.draw.circle(screen, ACCENT_HI, scaled(*ENTRY,1,1).center, 4)
 
-        # точка входа
-        sx = ox + 10 * scale
-        sy = oy + 26 * scale
-        pygame.draw.circle(screen, ACCENT_HI, (int(sx), int(sy)), 4)
-        pygame.draw.circle(screen, ACCENT_HI, (int(sx), int(sy)), 8, 1)
-        entry = self.font_tiny.render("ВЫ", True, ACCENT_HI)
-        screen.blit(entry, (sx + 10, sy - 6))
-
-        # легенда
-        ly = r.bottom - 34
-        pygame.draw.circle(screen, C_GREEN, (r.x + 24, ly + 5), 4)
-        screen.blit(self.font_tiny.render("ВЫХОД", True, TEXT_DIM), (r.x + 34, ly - 2))
-        pygame.draw.circle(screen, ACCENT_HI, (r.x + 104, ly + 5), 4)
-        screen.blit(self.font_tiny.render("ВЫ", True, TEXT_DIM), (r.x + 114, ly - 2))
-        note = self.font_tiny.render("5 СЕК. В ЗОНЕ ВЫХОДА", True, TEXT_FAINT)
-        screen.blit(note, (r.right - 18 - note.get_width(), ly - 2))
+        legend = self.font_tiny.render("БИРЮЗОВЫЙ — ЛЕСТНИЦА     ЗЕЛЁНЫЙ — ВЫХОД", True, TEXT_DIM)
+        screen.blit(legend, (r.x + 18, r.bottom - 21))
 
     # ------------------------------------------------------------------ #
     def draw_footer(self):
@@ -1043,7 +1143,6 @@ class LocationSelect:
             dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
             for event in pygame.event.get():
                 self.handle_event(event)
-            self._layout()
             self.update(dt)
             self.draw()
         return self.result
@@ -1097,6 +1196,7 @@ class StashScreen:
         self.glow = make_radial(256)
         self._build_layers()
         self._spawn_particles()
+        self._layout()
 
     # ------------------------------------------------------------------ #
     def _build_layers(self):
@@ -1217,6 +1317,7 @@ class StashScreen:
             )
             self._build_layers()
             self._spawn_particles()
+            self._layout()
         elif event.type == pygame.MOUSEMOTION:
             if self.grid.rect.collidepoint(event.pos):
                 self.hover = self.grid.item_at(event.pos)
@@ -1454,7 +1555,6 @@ class StashScreen:
             dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
             for event in pygame.event.get():
                 self.handle_event(event)
-            self._layout()
             self.update(dt)
             self.draw()
         self.profile.save()
@@ -1464,13 +1564,19 @@ def main():
     while True:
         menu = MainMenu()
         action = menu.run()
-        if action not in ("play", "stash"):
+        if action not in ("play", "stash", "character"):
             break
 
         if action == "stash":
             StashScreen().run()
             continue
 
+        if action == "character" or menu.profile.hero_id is None:
+            selection = CharacterSelect().run()
+            if selection == "quit":
+                break
+            if action == "character" or selection is None:
+                continue
         selector = LocationSelect()
         location = selector.run()
         if location == "factory":

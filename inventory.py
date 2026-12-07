@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 
 import pygame
+
+from characters import HEROES
 
 CELL = 42
 STASH_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stash.json")
@@ -188,6 +191,9 @@ class Grid:
     def total_value(self) -> int:
         return sum(it.get("value", 0) * it.get("count", 1) for it in self.items)
 
+    def item_count(self) -> int:
+        return sum(item.get("count", 1) for item in self.items)
+
     # -------------------------------------------------------------- #
     def to_list(self):
         out = []
@@ -309,6 +315,7 @@ def finish_drag(grid: Grid, item, offset, pos) -> bool:
 # --------------------------------------------------------------------------- #
 class Profile:
     def __init__(self, cols: int = 10, rows: int = 10):
+        self.hero_id = None
         self.stash = Grid(cols, rows)
         self.equipment = {key: None for key, _, _ in EQUIP_SLOTS}
 
@@ -319,6 +326,8 @@ class Profile:
         except (OSError, ValueError):
             data = {}
 
+        hero = data.get("hero")
+        self.hero_id = hero if isinstance(hero, str) and hero in HEROES else None
         self.stash.load(data.get("items", []))
         raw_eq = data.get("equipment") or {}
         for key, _, cats in EQUIP_SLOTS:
@@ -340,11 +349,20 @@ class Profile:
             "items": self.stash.to_list(),
             "equipment": {k: v for k, v in self.equipment.items() if v},
         }
+        if self.hero_id:
+            data["hero"] = self.hero_id
+        temporary = None
         try:
-            with open(STASH_PATH, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(STASH_PATH),
+                                             encoding="utf-8", delete=False) as f:
+                temporary = f.name
                 json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(temporary, STASH_PATH)
         except OSError:
-            pass
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
+            return False
+        return True
 
     def equipped(self, key):
         name = self.equipment.get(key)
@@ -371,7 +389,13 @@ def add_to_stash(items):
     """Переложить добычу в схрон (после успешной эвакуации)."""
     profile = Profile()
     profile.load()
-    for it in items:
-        name = it["name"] if isinstance(it, dict) else str(it)
-        profile.stash.add(name)
+    for item in items:
+        if isinstance(item, dict):
+            name = item["name"]
+            count = item.get("count", 1)
+        else:
+            name, count = str(item), 1
+        for _ in range(count):
+            if profile.stash.add(name) is None:
+                break
     profile.save()

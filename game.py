@@ -1,7 +1,7 @@
 """
 Завод (Factory) — первая локация Escape from Tarkov 2D.
 
-Вид сверху. Тёмные цеха, склад, офисы и подвал с туннелями.
+Вид сверху. Литейный зал, служебный ярус, крановые мостки и техтоннели.
 Цель рейда: собрать лут и уйти через один из выходов.
 
 Управление:
@@ -9,7 +9,7 @@
     Мышь           — прицеливание
     ЛКМ            — огонь
     R              — перезарядка
-    E              — обыскать контейнер
+    E              — обыскать контейнер или перейти по лестнице
     Shift          — бег (тратит выносливость)
     Ctrl           — присесть
     TAB            — инвентарь
@@ -23,17 +23,19 @@ import random
 
 import pygame
 
+import factory_art
+from factory_layout import ENTRY, GRID_SIZE, LEVEL_NAMES, PLANS, STAIRS
 import inventory
+from characters import HEROES, SCAV_LOOKS, raid_names
 
 # --------------------------------------------------------------------------- #
 #  Константы мира
 # --------------------------------------------------------------------------- #
 TILE = 32
-GW, GH = 72, 52
+GW, GH = GRID_SIZE
 WW, WH = GW * TILE, GH * TILE
 FPS = 60
 
-C_FLOOR = ((58, 58, 54), (53, 53, 49), (63, 62, 57), (49, 50, 47))
 C_WALL = (33, 33, 31)
 C_WALL_FACE = (47, 47, 43)
 C_WALL_TOP = (24, 24, 22)
@@ -61,15 +63,6 @@ LOOT_COLOR = {
     "weapon": (74, 86, 60),
     "med": (150, 148, 138),
 }
-
-SCAV_SPAWNS = [
-    (30, 10), (31, 26), (24, 9),        # цех
-    (48, 12), (60, 14), (56, 22),       # склад
-    (10, 40), (22, 36),                 # офисы
-    (42, 40), (50, 38),                 # подвал
-    (40, 18),                           # коридор
-]
-
 
 # --------------------------------------------------------------------------- #
 #  Утилиты
@@ -104,7 +97,7 @@ def make_radial(size: int = 192, power: float = 1.8) -> pygame.Surface:
             if d >= 1.0:
                 continue
             a = int((1.0 - d) ** power * 255)
-            surf.set_at((x, y), (255, 255, 255, a))
+            surf.set_at((x, y), (0, 0, 0, a))
     return surf
 
 
@@ -127,14 +120,16 @@ def panel(surf, rect, alpha=150):
 #  Карта завода
 # --------------------------------------------------------------------------- #
 class FactoryMap:
-    def __init__(self):
+    def __init__(self, level="ground"):
+        self.level = level
+        self.stairs = {}
         self.grid = [[1] * GW for _ in range(GH)]
         self.props = []
         self.loot = []
         self.extracts = []
         self.lamps = []
         self.rooms = []
-        self.spawn_px = (10 * TILE + TILE // 2, 26 * TILE + TILE // 2)
+        self.spawn_px = tuple(v * TILE + TILE // 2 for v in ENTRY)
         self._build()
 
     # -------------------------------------------------------------- #
@@ -171,85 +166,40 @@ class FactoryMap:
 
     # -------------------------------------------------------------- #
     def _build(self):
-        # ---- помещения -------------------------------------------------
-        self.room(6, 8, 28, 22, "ЦЕХ")            # главный производственный цех
-        self.carve(34, 16, 10, 6)                 # коридор цех -> склад
-        self.room(44, 6, 22, 20, "СКЛАД")         # склад с контейнерами
-        self.room(50, 2, 8, 4, "ВОРОТА 0")        # выход на севере
-        self.carve(50, 5, 8, 3)                   # проход к воротам 0
-        self.room(6, 34, 22, 12, "ОФИСЫ")         # офисы
-        self.carve(14, 30, 6, 5)                  # цех -> офисы
-        self.room(34, 34, 20, 12, "ПОДВАЛ")       # подвал и туннели
-        self.carve(40, 26, 4, 9)                  # склад -> подвал
-        self.carve(28, 38, 7, 4)                  # офисы -> подвал
-        self.room(58, 36, 10, 8, "ВОРОТА 3")      # выход на юго-востоке
-        self.carve(54, 38, 5, 4)                  # подвал -> ворота 3
+        plan = PLANS[self.level]
+        for room in plan.rooms:
+            self.room(*room)
+        for passage in plan.passages:
+            self.carve(*passage)
+        for lower, upper, x, y in STAIRS:
+            if self.level in (lower, upper):
+                other = upper if self.level == lower else lower
+                self.stairs.setdefault(other, []).append(pygame.Rect(x*TILE, y*TILE, TILE, TILE))
 
-        # ---- свет ------------------------------------------------------
-        for tx, ty in ((12, 12), (22, 12), (12, 22), (22, 22), (28, 18)):
-            self.lamp(tx, ty, 240)
-        for tx, ty in ((48, 12), (58, 12), (48, 20), (60, 20)):
-            self.lamp(tx, ty, 230)
-        for tx, ty in ((12, 38), (22, 38)):
-            self.lamp(tx, ty, 190)
-        for tx, ty in ((38, 38), (48, 40)):
-            self.lamp(tx, ty, 180)
-        self.lamp(40, 18, 170)
-        self.lamp(42, 30, 160)
-        self.lamp(53, 4, 150)
-        self.lamp(62, 40, 170)
+        # Границы стен до добавления оборудования и контейнеров.
+        self.structure = [row.copy() for row in self.grid]
+        self.wall_edges = []
+        for y, row in enumerate(self.grid):
+            for x, solid in enumerate(row):
+                if solid:
+                    continue
+                cell = pygame.Rect(x * TILE, y * TILE, TILE, TILE)
+                for dx, dy, a, b in ((-1, 0, cell.topleft, cell.bottomleft),
+                                     (1, 0, cell.topright, cell.bottomright),
+                                     (0, -1, cell.topleft, cell.topright),
+                                     (0, 1, cell.bottomleft, cell.bottomright)):
+                    nx, ny = x + dx, y + dy
+                    if not (0 <= nx < GW and 0 <= ny < GH) or self.grid[ny][nx]:
+                        self.wall_edges.append((a, b))
 
-        # ---- цех: станки, колонны, конвейер ---------------------------
-        for ty in (11, 15, 19, 23):
-            self.add_prop(9, ty, 4, 2, "machine")
-        self.add_prop(16, 11, 3, 3, "machine")
-        self.add_prop(16, 22, 3, 3, "machine")
-        for tx, ty in ((20, 12), (20, 18), (20, 24), (26, 12), (26, 18), (26, 24)):
-            self.add_prop(tx, ty, 1, 1, "pillar")
-        self.add_prop(22, 28, 6, 1, "conveyor")
-        self.add_prop(28, 8, 1, 3, "pipe")
-
-        # ---- склад: стеллажи и паллеты --------------------------------
-        for tx in (46, 50, 54, 58, 62):
-            self.add_prop(tx, 8, 2, 10, "shelf")
-        self.add_prop(61, 19, 3, 3, "crates")
-        self.add_prop(45, 20, 2, 2, "crates")
-
-        # ---- офисы: столы и перегородки -------------------------------
-        for tx in (8, 13, 18):
-            self.add_prop(tx, 36, 3, 1, "desk")
-        for tx in (8, 13):
-            self.add_prop(tx, 41, 3, 1, "desk")
-        self.add_prop(17, 34, 1, 1, "pillar")
-        self.add_prop(26, 34, 1, 1, "pillar")
-        self.add_prop(26, 45, 1, 1, "pillar")
-
-        # ---- подвал: трубы и насосы -----------------------------------
-        self.add_prop(36, 36, 1, 8, "pipe")
-        self.add_prop(44, 36, 1, 8, "pipe")
-        self.add_prop(38, 44, 10, 1, "pipe")
-        self.add_prop(40, 40, 2, 2, "machine")
-
-        # ---- контейнеры с лутом ---------------------------------------
-        for tx, ty, kind in (
-            (30, 9, "crate"), (31, 29, "crate"), (15, 29, "crate"),
-            (48, 22, "crate"), (52, 22, "crate"), (56, 22, "weapon"),
-            (60, 22, "crate"), (64, 7, "crate"),
-            (10, 39, "safe"), (20, 39, "safe"), (23, 43, "med"), (8, 44, "crate"),
-            (39, 42, "crate"), (47, 42, "weapon"), (51, 35, "med"), (35, 35, "crate"),
-            (37, 17, "crate"),
-        ):
-            self.add_loot(tx, ty, kind)
-
-        # ---- зоны эвакуации -------------------------------------------
-        self.extracts.append({
-            "name": "ВОРОТА 0",
-            "rect": pygame.Rect(51 * TILE, 2 * TILE, 6 * TILE, 3 * TILE),
-        })
-        self.extracts.append({
-            "name": "ВОРОТА 3",
-            "rect": pygame.Rect(59 * TILE, 37 * TILE, 8 * TILE, 6 * TILE),
-        })
+        for args in plan.lamps:
+            self.lamp(*args)
+        for args in plan.equipment:
+            self.add_prop(*args)
+        for args in plan.loot:
+            self.add_loot(*args)
+        for x, y, w, h, name in plan.exits:
+            self.extracts.append({"name": name, "rect": pygame.Rect(x*TILE, y*TILE, w*TILE, h*TILE)})
 
     # -------------------------------------------------------------- #
     def patrol_points(self, px, py, count=4):
@@ -267,33 +217,29 @@ class FactoryMap:
         return pts
 
     # -------------------------------------------------------------- #
-    def build_surface(self) -> pygame.Surface:
-        surf = pygame.Surface((WW, WH))
-        surf.fill((7, 7, 7))
-        rng = random.Random(1337)
+    def build_surface(self, lower_view=None) -> pygame.Surface:
+        surf = factory_art.concrete((WW, WH), self.props)
+        factory_art.draw_floor_details(surf, self.level, self.rooms, TILE)
+        factory_art.draw_service_channels(surf, self.props)
+        if lower_view is not None:
+            lower_view = lower_view.copy()
+            lower_view.fill((62, 67, 72), special_flags=pygame.BLEND_RGB_MULT)
+            for x, y, w, h in PLANS[self.level].passages:
+                deck = pygame.Rect(x*TILE, y*TILE, w*TILE, h*TILE)
+                factory_art.draw_grating(surf, lower_view, deck)
 
         def floor_at(i, j):
-            return 0 <= i < GW and 0 <= j < GH and self.grid[j][i] == 0
+            return 0 <= i < GW and 0 <= j < GH and self.structure[j][i] == 0
 
-        # пол
-        for j in range(GH):
-            for i in range(GW):
-                if not floor_at(i, j):
-                    continue
-                base = C_FLOOR[rng.randrange(len(C_FLOOR))]
-                v = rng.randint(-6, 6)
-                col = tuple(max(0, min(255, c + v)) for c in base)
-                rect = pygame.Rect(i * TILE, j * TILE, TILE, TILE)
-                pygame.draw.rect(surf, col, rect)
-                pygame.draw.line(surf, (46, 46, 42),
-                                 (rect.x, rect.bottom - 1), (rect.right, rect.bottom - 1))
-                if rng.random() < 0.07:
-                    stain = (max(0, col[0] - 10), max(0, col[1] - 10), max(0, col[2] - 9))
-                    pygame.draw.ellipse(
-                        surf, stain,
-                        (rect.x + rng.randint(2, 12), rect.y + rng.randint(2, 12),
-                         rng.randint(8, 18), rng.randint(6, 14)),
-                    )
+        for prop in self.props:
+            if prop["kind"] in factory_art.EQUIPMENT_ART:
+                continue
+            r = prop["rect"]
+            shade = pygame.Surface((r.w + 10, r.h + 10), pygame.SRCALPHA)
+            pygame.draw.rect(shade, (18, 18, 14, 38), shade.get_rect(), border_radius=6)
+            pygame.draw.rect(shade, (18, 18, 14, 75), shade.get_rect().inflate(-5, -5),
+                             border_radius=4)
+            surf.blit(shade, (r.x - 5, r.y - 5))
 
         # стены
         for j in range(GH):
@@ -301,7 +247,10 @@ class FactoryMap:
                 if floor_at(i, j):
                     continue
                 rect = pygame.Rect(i * TILE, j * TILE, TILE, TILE)
-                pygame.draw.rect(surf, C_WALL, rect)
+                if lower_view is not None:
+                    surf.blit(lower_view, rect, rect)
+                else:
+                    pygame.draw.rect(surf, C_WALL, rect)
                 if floor_at(i, j + 1):
                     pygame.draw.rect(surf, C_WALL_FACE, (rect.x, rect.bottom - 7, TILE, 7))
                 if floor_at(i, j - 1):
@@ -312,9 +261,14 @@ class FactoryMap:
                     pygame.draw.line(surf, (41, 41, 38),
                                      (rect.right - 1, rect.y), (rect.right - 1, rect.bottom))
 
+        factory_art.draw_wall_trim(surf, self.wall_edges, self.level, TILE, self.structure)
         # статичные объекты
         for prop in self.props:
             self._draw_prop(surf, prop)
+
+        for destination, landings in self.stairs.items():
+            for rect in landings:
+                factory_art.draw_stairs(surf, rect, LEVEL_NAMES[destination])
 
         return surf
 
@@ -332,12 +286,10 @@ class FactoryMap:
             pygame.draw.line(surf, lo_c, (r.x, r.bottom - 1), (r.right - 1, r.bottom - 1))
             pygame.draw.line(surf, lo_c, (r.right - 1, r.y), (r.right - 1, r.bottom - 1))
 
-        if kind == "machine":
-            bevel((66, 68, 66))
-            inner = r.inflate(-10, -10)
-            pygame.draw.rect(surf, (48, 50, 48), inner)
-            pygame.draw.rect(surf, (90, 92, 88), (inner.x + 4, inner.y + 4, inner.w // 2, 5))
-            pygame.draw.circle(surf, (120, 110, 78), (inner.centerx, inner.centery), 4)
+        if kind in factory_art.EQUIPMENT_ART:
+            factory_art.draw_equipment(surf, kind, r)
+        elif kind == "container":
+            factory_art.draw_container(surf,r)
         elif kind == "shelf":
             bevel((78, 68, 48))
             for y in range(r.y + 8, r.bottom - 6, 12):
@@ -349,7 +301,15 @@ class FactoryMap:
             pygame.draw.rect(surf, (54, 58, 54), (r.x + 5, r.y + 5, 9, 4))
         elif kind == "pillar":
             pygame.draw.rect(surf, (60, 60, 56), r)
-            pygame.draw.rect(surf, (76, 76, 70), r.inflate(-8, -8))
+            pygame.draw.rect(surf, (106, 104, 92), r.inflate(-4, -4), border_radius=2)
+            pygame.draw.rect(surf, (84, 85, 76), r.inflate(-8, -8))
+            for x in (r.left + 3, r.right - 4):
+                for y in (r.top + 3, r.bottom - 4):
+                    pygame.draw.circle(surf, (49, 51, 46), (x, y), 2)
+                    surf.set_at((x - 1, y - 1), (156, 151, 127))
+            for x in range(r.x + 4, r.right - 5, 8):
+                pygame.draw.line(surf, (162, 133, 74), (x, r.bottom - 3),
+                                 (x + 3, r.bottom - 6), 2)
         elif kind == "pipe":
             color = (92, 94, 90)
             if r.w >= r.h:
@@ -366,8 +326,10 @@ class FactoryMap:
                                  (r.centerx + 4, r.bottom))
         elif kind == "conveyor":
             pygame.draw.rect(surf, (52, 52, 50), r)
-            for x in range(r.x + 4, r.right - 4, 12):
-                pygame.draw.circle(surf, (78, 78, 74), (x, r.centery), 3)
+            pygame.draw.rect(surf, (71, 76, 71), r.inflate(-3, -4), 2)
+            for x in range(r.x + 4, r.right - 4, 9):
+                pygame.draw.line(surf, (35, 39, 37), (x, r.y + 5), (x, r.bottom - 5), 4)
+                pygame.draw.line(surf, (108, 112, 101), (x+1, r.y + 5), (x+1, r.bottom - 5))
             pygame.draw.line(surf, (34, 34, 32), (r.x, r.bottom - 1), (r.right, r.bottom - 1))
         elif kind == "crates":
             bevel((112, 86, 52))
@@ -386,6 +348,10 @@ class FactoryMap:
                 if self.grid[j][i] == 0:
                     color = (74, 74, 68) if (i + j) % 2 else (68, 68, 62)
                     mini.fill(color, (i * scale, j * scale, scale, scale))
+        for landings in self.stairs.values():
+            for r in landings:
+                pygame.draw.rect(mini, (91, 189, 213), (r.x // TILE * scale - 1,
+                                 r.y // TILE * scale - 1, scale + 2, scale + 2))
         return mini
 
 
@@ -396,6 +362,10 @@ class Player:
     def __init__(self, x, y, rows=4, weapon=None):
         self.x = float(x)
         self.y = float(y)
+        self.stride = 0.0
+        self.walking = False
+        self.draw_angle = 0.0
+        self.facing = 0
         self.r = 11.0
         self.angle = 0.0
         self.health = 100.0
@@ -415,13 +385,21 @@ class Player:
 
 
 class Scav:
-    def __init__(self, x, y, waypoints):
+    def __init__(self, x, y, waypoints, name, look):
+        self.name = name
+        self.look = look
         self.x = float(x)
         self.y = float(y)
+        self.stride = 0.0
+        self.walking = False
+        self.draw_angle = 0.0
+        self.facing = 0
         self.r = 11.0
         self.hp = 60.0
         self.max_hp = 60.0
         self.angle = random.uniform(0, math.tau)
+        self.draw_angle = self.angle
+        self.facing = round(self.angle * 4/math.pi) % 8
         self.waypoints = waypoints
         self.wp = 0
         self.state = "patrol"
@@ -451,9 +429,13 @@ class FactoryRaid:
         self.f_tiny = load_font(11)
         self.f_mono = pygame.font.SysFont("consolas", 15, bold=True)
 
-        self.map = FactoryMap()
-        self.world = self.map.build_surface()
-        self.minimap = self.map.build_minimap()
+        self.light_sprite = make_radial(192, 1.8)
+        population = sum(len(plan.patrols) for plan in PLANS.values())
+        self.names = raid_names(population)
+        self.looks = iter(random.sample(SCAV_LOOKS, population))
+        self.scav_sprites = {}
+        self.floors = {}
+        self._activate_floor("ground")
 
         # экипировка из схрона
         self.profile = inventory.Profile()
@@ -465,12 +447,6 @@ class FactoryRaid:
         rows = 4 + (1 if backpack else 0)
 
         self.player = Player(*self.map.spawn_px, rows=rows, weapon=self.weapon_name)
-        self.scavs = [
-            Scav(tx * TILE + TILE // 2, ty * TILE + TILE // 2,
-                 self.map.patrol_points(tx * TILE + TILE // 2, ty * TILE + TILE // 2))
-            for tx, ty in SCAV_SPAWNS
-        ]
-
         self.cam_x = 0.0
         self.cam_y = 0.0
         self.tracers = []
@@ -494,13 +470,40 @@ class FactoryRaid:
         self.drag_item = None
         self.drag_off = (0, 0)
 
-        self.light_sprite = make_radial(192, 1.8)
+        hero = HEROES[self.profile.hero_id or "grach"]
+        self.player_sprites = factory_art.ActorSprites(
+            coat=hero.coat, armed=bool(self.weapon_name), pack=bool(backpack),
+            headwear="helmet" if self.helmet else "cap", scarf=self.profile.hero_id == "kremen")
         self._light_cache = {}
         self._layout_inventory()
 
     # -------------------------------------------------------------- #
     #  Служебное
     # -------------------------------------------------------------- #
+    def _activate_floor(self, level):
+        if level not in self.floors:
+            layout = FactoryMap(level)
+            lower = self.floors["ground"][1] if level in ("mezzanine", "gantry") else None
+            world = layout.build_surface(lower)
+            scavs = []
+            for tx, ty in PLANS[level].patrols:
+                x, y = (tx + 0.5) * TILE, (ty + 0.5) * TILE
+                look = next(self.looks)
+                coat, headwear, pack = look
+                self.scav_sprites[look] = factory_art.ActorSprites(coat=coat, headwear=headwear, pack=pack)
+                scavs.append(Scav(x, y, layout.patrol_points(x, y), next(self.names), look))
+            lights = factory_art.build_lightmap((WW, WH), layout.lamps, layout.wall_edges,
+                                                layout.props, self.light_sprite)
+            self.floors[level] = layout, world, layout.build_minimap(), scavs, lights
+        self.map, self.world, self.minimap, self.scavs, self.lamp_shadows = self.floors[level]
+
+    def current_stair(self):
+        for destination, landings in self.map.stairs.items():
+            for landing in landings:
+                if landing.collidepoint(self.player.x, self.player.y):
+                    return destination
+        return None
+
     def _light(self, radius):
         key = max(20, int(radius / 20) * 20)
         sprite = self._light_cache.get(key)
@@ -534,12 +537,18 @@ class FactoryRaid:
         return False
 
     def move_entity(self, ent, dx, dy):
+        old_x, old_y = ent.x, ent.y
         nx = ent.x + dx
         if not self.collides(nx, ent.y, ent.r):
             ent.x = nx
         ny = ent.y + dy
         if not self.collides(ent.x, ny, ent.r):
             ent.y = ny
+        dx, dy = ent.x-old_x, ent.y-old_y
+        distance = math.hypot(dx, dy)
+        ent.walking = distance > 0.01
+        backwards = dx*math.cos(ent.angle) + dy*math.sin(ent.angle) < -distance*0.35
+        ent.stride += -distance if backwards else distance
 
     def raycast(self, start, angle, max_d, targets):
         """Возвращает (точка, цель, попал_в_стену)."""
@@ -619,9 +628,19 @@ class FactoryRaid:
             if hit.hp <= 0:
                 hit.alive = False
                 self.kills += 1
-                self.toast("ДИКИЙ УСТРАНЁН", 2.0)
+                self.toast("УСТРАНЁН: " + hit.name, 2.0)
 
     def player_interact(self):
+        destination = self.current_stair()
+        if destination:
+            self._activate_floor(destination)
+            self.tracers.clear()
+            self.flashes.clear()
+            self.particles.clear()
+            self.extract_progress = 0.0
+            self.extract_name = ""
+            self.toast(LEVEL_NAMES[destination])
+            return
         p = self.player
         best = None
         best_d = 1e9
@@ -759,6 +778,8 @@ class FactoryRaid:
                 else:
                     s.angle = math.atan2(dy, dx)
                     self.move_entity(s, dx / d * 40 * dt, dy / d * 40 * dt)
+                    if not s.walking:
+                        s.wp = (s.wp + 1) % len(s.waypoints)
 
     # -------------------------------------------------------------- #
     #  Логика
@@ -789,6 +810,7 @@ class FactoryRaid:
 
         self._layout_inventory()
         p = self.player
+        p.walking = False
         p.fire_timer = max(0.0, p.fire_timer - dt)
 
         # перезарядка
@@ -844,7 +866,16 @@ class FactoryRaid:
 
         # дикие
         for s in self.scavs:
+            s.walking = False
             self.update_scav(s, dt)
+        for actor in (p, *self.scavs):
+            delta = (actor.angle - actor.draw_angle + math.pi) % math.tau - math.pi
+            turn = (22 if actor is p else 12) * dt
+            actor.draw_angle += max(-turn, min(turn, delta))
+            # Небольшой запас у границы ракурсов убирает дрожание прицела.
+            offset = (actor.draw_angle - actor.facing*math.pi/4 + math.pi) % math.tau - math.pi
+            if abs(offset) > math.pi/8 + 0.045:
+                actor.facing = round(actor.draw_angle*4/math.pi) % 8
 
         # эффекты
         for t in self.tracers:
@@ -1029,56 +1060,29 @@ class FactoryRaid:
 
     def draw_scavs(self):
         for s in self.scavs:
-            if not s.alive:
-                # труп
-                pos = (self._sx(s.x), self._sy(s.y))
-                pygame.draw.circle(self.screen, (60, 50, 42), pos, 9)
-                pygame.draw.circle(self.screen, (44, 34, 30), pos, 9, 1)
-                continue
             x, y = self._sx(s.x), self._sy(s.y)
             if not (-40 < x < self.screen.get_width() + 40 and
                     -40 < y < self.screen.get_height() + 40):
                 continue
-            body = (128, 78, 60) if s.hit_flash <= 0 else (230, 210, 200)
-            # оружие
-            gx = x + math.cos(s.angle) * 18
-            gy = y + math.sin(s.angle) * 18
-            pygame.draw.line(self.screen, (34, 32, 30), (x, y), (gx, gy), 4)
-            pygame.draw.circle(self.screen, (52, 42, 34), (x, y), 11)
-            pygame.draw.circle(self.screen, body, (x, y), 9)
-            pygame.draw.circle(self.screen, (168, 138, 110), (x, y), 4)
+            self.scav_sprites[s.look].draw(self.screen, s, (x, y))
+            if not s.alive:
+                continue
             if s.hp < s.max_hp:
-                bar = pygame.Rect(x - 14, y - 22, 28, 4)
+                bar = pygame.Rect(x - 14, y - 34, 28, 4)
                 pygame.draw.rect(self.screen, (30, 30, 28), bar)
                 w = int(28 * max(0, s.hp / s.max_hp))
                 pygame.draw.rect(self.screen, C_RED, (bar.x, bar.y, w, 4))
-            label = self.f_tiny.render("ДИКИЙ", True, (196, 132, 110))
-            self.screen.blit(label, (x - label.get_width() // 2, y + 12))
+            label = self.f_small_bold.render(s.name, True, (221, 179, 145))
+            caption = label.get_rect(midtop=(x, y + 27))
+            panel(self.screen, caption.inflate(8, 2), 145)
+            self.screen.blit(label, caption)
             if s.alerted:
                 mark = self.f_small_bold.render("!", True, (230, 190, 90))
-                self.screen.blit(mark, (x - 3, y - 36))
+                self.screen.blit(mark, (x - 3, y - 49))
 
     def draw_player(self):
         p = self.player
-        x, y = self._sx(p.x), self._sy(p.y)
-        if not p.alive:
-            pygame.draw.circle(self.screen, (70, 60, 50), (x, y), 11)
-            pygame.draw.circle(self.screen, (40, 34, 30), (x, y), 11, 1)
-            return
-        gx = x + math.cos(p.angle) * 24
-        gy = y + math.sin(p.angle) * 24
-        # оружие
-        pygame.draw.line(self.screen, (30, 30, 28), (x, y), (gx, gy), 5)
-        pygame.draw.line(self.screen, (58, 58, 54), (x, y), (gx, gy), 2)
-        # тело
-        pygame.draw.circle(self.screen, (30, 34, 28), (x, y), 12)
-        pygame.draw.circle(self.screen, (84, 96, 72), (x, y), 10)
-        pygame.draw.circle(self.screen, (110, 122, 92), (x, y), 6)
-        pygame.draw.circle(self.screen, (176, 158, 126), (x, y), 4)
-        # направление
-        pygame.draw.line(self.screen, C_ACCENT_HI,
-                         (x + math.cos(p.angle) * 13, y + math.sin(p.angle) * 13),
-                         (x + math.cos(p.angle) * 18, y + math.sin(p.angle) * 18), 2)
+        self.player_sprites.draw(self.screen, p, (self._sx(p.x), self._sy(p.y)))
 
     def draw_effects(self):
         for t in self.tracers:
@@ -1094,12 +1098,10 @@ class FactoryRaid:
         screen = self.screen
         vw, vh = screen.get_size()
         dark = pygame.Surface((vw, vh), pygame.SRCALPHA)
-        dark.fill((4, 4, 6, 172))
-
+        dark.fill((14, 18, 23, 141))
+        # Копируем готовую маску без повторного смешивания альфа-канала.
+        dark.blit(self.lamp_shadows, self._draw_offset, special_flags=pygame.BLEND_RGBA_MIN)
         lights = []
-        for idx, (lx, ly, lr) in enumerate(self.map.lamps):
-            flicker = 1.0 + 0.03 * math.sin(self.time * 7.0 + idx * 1.7)
-            lights.append((lx, ly, lr * flicker))
         p = self.player
         if p.alive:
             lights.append((p.x, p.y, 250))
@@ -1124,7 +1126,7 @@ class FactoryRaid:
         panel(screen, pygame.Rect(24, 20, 210, 62), 140)
         loc = render_spaced(self.f_small_bold, "ЗАВОД", C_ACCENT_HI, 2)
         screen.blit(loc, (36, 30))
-        sub = self.f_tiny.render("ЛОКАЦИЯ 01  •  РЕЙД", True, C_FAINT)
+        sub = self.f_tiny.render(LEVEL_NAMES[self.map.level], True, C_FAINT)
         screen.blit(sub, (36, 52))
         kills = self.f_tiny.render(f"УСТРАНЕНО: {self.kills}", True, C_DIM)
         screen.blit(kills, (36, 64))
@@ -1228,8 +1230,11 @@ class FactoryRaid:
             y -= 20
 
         # подсказка взаимодействия
-        p_pos = (p.x, p.y)
-        for c in self.map.loot:
+        destination = self.current_stair()
+        if destination:
+            prompt = self.f_small_bold.render("E — ПЕРЕЙТИ: " + LEVEL_NAMES[destination], True, C_ACCENT_HI)
+            screen.blit(prompt, prompt.get_rect(center=(vw // 2, vh - 144)))
+        for c in (() if destination else self.map.loot):
             if c["opened"]:
                 continue
             if math.hypot(c["rect"].centerx - p.x, c["rect"].centery - p.y) < 52:
@@ -1254,7 +1259,7 @@ class FactoryRaid:
         # управление
         hint = render_spaced(
             self.f_tiny,
-            "WASD ДВИЖЕНИЕ   ЛКМ ОГОНЬ   R ПЕРЕЗАРЯДКА   E ЛУТ   "
+            "WASD ДВИЖЕНИЕ   ЛКМ ОГОНЬ   R ПЕРЕЗАРЯДКА   E ЛУТ / ЛЕСТНИЦА   "
             "SHIFT БЕГ   CTRL ПРИСЕСТЬ   TAB ИНВЕНТАРЬ   ESC ПАУЗА",
             C_FAINT, 1)
         screen.blit(hint, (vw // 2 - hint.get_width() // 2, vh - 26))
@@ -1360,7 +1365,7 @@ class FactoryRaid:
             color = C_RED
             lines = [
                 f"Устранено диких: {self.kills}",
-                f"Собрано предметов: {len(self.player.inventory)}",
+                f"Собрано предметов: {self.player.inventory.item_count()}",
                 "",
                 "ENTER — В МЕНЮ",
             ]
@@ -1370,7 +1375,7 @@ class FactoryRaid:
             lines = [
                 f"Выход: {self.extract_name}",
                 f"Устранено диких: {self.kills}",
-                f"Собрано предметов: {len(self.player.inventory)}",
+                f"Собрано предметов: {self.player.inventory.item_count()}",
                 f"Время в рейде: {int(self.raid_total - self.raid_time)} сек.",
                 "",
                 "ENTER — В МЕНЮ",
