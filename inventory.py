@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import os
 import tempfile
@@ -19,12 +20,25 @@ import pygame
 
 from characters import HEROES
 
+START_ITEMS = [
+    "АК-74Н", "Аптечка", "Бинт", "Бинт", "Патроны 5.45x39",
+    "Доллары", "Ключ от офиса", "Магазин 5.45",
+    "Броня 6Б13", "Шлем 6Б47", "Рюкзак «Беркут»", "ПП-19 «Витязь»",
+    "Разгрузка «Смерч»", "Очки «Тактика»", "Маска «Альфа»",
+]
+START_EQUIPMENT = {"weapon": "АК-74Н", "armor": "Броня 6Б13",
+                     "rig": "Разгрузка «Смерч»"}
+
 CELL = 40
 STASH_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stash.json")
 
 # name: (ширина, высота, цвет, цена, категория)
+BOSS_TROPHY = "Жетон Тагиллы"
 ITEM_DB = {
+    BOSS_TROPHY: (1, 1, (176, 104, 54), 100000, "valuable"),
     "АК-74Н": (4, 2, (64, 68, 60), 18500, "weapon"),
+    "ПП «Шмель»": (2, 2, (80, 76, 66), 7500, "weapon"),
+    "Жилет «Смена»": (2, 2, (103, 94, 76), 8800, "armor"),
     "ПП-19 «Витязь»": (3, 2, (70, 74, 62), 16000, "weapon"),
     "Магазин 5.45": (1, 2, (80, 84, 68), 3200, "mag"),
     "Приклад АК": (2, 1, (74, 70, 58), 4100, "mod"),
@@ -33,6 +47,8 @@ ITEM_DB = {
     "Бинт": (1, 1, (168, 164, 152), 900, "med"),
     "Обезболивающее": (1, 1, (140, 150, 168), 6400, "med"),
     "Жгут": (1, 1, (140, 120, 110), 1200, "med"),
+    "Шина": (1, 1, (122, 142, 134), 2900, "med"),
+    "Морфин": (1, 1, (105, 136, 165), 12500, "med"),
     "Патроны 5.45x39": (1, 1, (126, 112, 70), 1200, "ammo"),
     "Патроны 9x19": (1, 1, (120, 108, 68), 900, "ammo"),
     "Рубли": (1, 1, (120, 132, 96), 1000, "money"),
@@ -60,6 +76,7 @@ ITEM_DB = {
 
 # броня/шлем: класс защиты, прочность, снижение урона
 ARMOR_DB = {
+    "Жилет «Смена»": (1, 18, 0.15),
     "Броня 6Б13": (3, 40, 0.35),
     "Броня «Заслон»": (4, 55, 0.45),
     "Шлем 6Б47": (2, 30, 0.15),
@@ -121,7 +138,7 @@ def item_info(name: str) -> dict:
 
 
 def format_money(value: int) -> str:
-    return f"{int(value):,} ₽".replace(",", " ")
+    return f"{int(value):,} руб.".replace(",", " ")
 
 
 # --------------------------------------------------------------------------- #
@@ -185,6 +202,8 @@ class Grid:
                         self.items.remove(item)
                     return True
         item["x"], item["y"] = x, y
+        if not any(other is item for other in self.items):
+            self.items.append(item)
         return True
 
     def find_spot(self, item: dict):
@@ -408,6 +427,8 @@ class Profile:
     START_MONEY = 350000
 
     def __init__(self, cols: int = 10, rows: int = 10, cell: int = CELL):
+        self.load_failed = False
+        self.equipment_durability = {}
         self.hero_id = None
         self.money = self.START_MONEY
         self.stash = Grid(cols, rows, cell)
@@ -433,25 +454,41 @@ class Profile:
                     self.rig.remove(item)
                     self.stash.add(item["name"])
 
-    def clear_rig(self) -> bool:
-        """Снять разгрузку: её содержимое уходит в схрон."""
-        moved = []
-        for item in list(self.rig.items):
-            if self.stash.add(item["name"]) is None:
-                for back in moved:  # откат
-                    self.rig.items.append(back)
+    def clear_rig(self, pos=None) -> bool:
+        """Сначала проверить, что в схрон войдут и разгрузка, и всё содержимое."""
+        rig = self.equipped("rig")
+        if not rig:
+            return False
+        stash = deepcopy(self.stash)
+        if pos is None:
+            if stash.add(rig["name"]) is None:
                 return False
-            self.rig.remove(item)
-            moved.append(item)
+        elif not drop_centered(stash, rig, pos):
+            return False
+        for item in self.rig.items:
+            for _ in range(item["count"]):
+                added = stash.add(item["name"])
+                if added is None:
+                    return False
+                if "durability" in item:
+                    added["durability"] = item["durability"]
+        self.stash.items = stash.items
+        self.rig.items.clear()
         self.equipment["rig"] = None
         return True
 
     # -------------------------------------------------------------- #
     def load(self, defaults_items=(), defaults_equipment=None):
+        self.load_failed = False
         try:
             with open(STASH_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("Invalid profile")
+        except FileNotFoundError:
+            data = {}
         except (OSError, ValueError):
+            self.load_failed = True
             data = {}
 
         hero = data.get("hero")
@@ -460,7 +497,14 @@ class Profile:
             self.money = max(0, int(data.get("money", self.START_MONEY)))
         except (TypeError, ValueError):
             self.money = self.START_MONEY
-        self.stash.load(data.get("items", []))
+        # Старые сохранения могут содержать пачки рублей прямо в схроне.
+        stored = []
+        for entry in data.get("items", []):
+            if entry.get("name") == "Рубли":
+                self.money += ITEM_DB["Рубли"][3] * int(entry.get("count", 1))
+            else:
+                stored.append(entry)
+        self.stash.load(stored)
         self.pockets.load(data.get("pockets", []))
 
         raw_eq = data.get("equipment") or {}
@@ -470,11 +514,16 @@ class Profile:
                 self.equipment[key] = name
 
         had_equipment = bool(raw_eq)
-        if not had_equipment and defaults_equipment:
+        self.equipment_durability = {
+            key: max(0, min(ARMOR_DB[name][1], int(value)))
+            for key, value in data.get("equipment_durability", {}).items()
+            if (name := self.equipment.get(key)) in ARMOR_DB
+        }
+        if "equipment" not in data and defaults_equipment:
             for key, name in defaults_equipment.items():
                 if self.equipment.get(key) is None:
                     self.equipment[key] = name
-        if not self.stash.items and not had_equipment:
+        if "items" not in data and not had_equipment:
             for name in defaults_items:
                 self.stash.add(name)
 
@@ -482,6 +531,8 @@ class Profile:
         self.rig.load(data.get("rig", []))
 
     def save(self):
+        if self.load_failed:
+            return False
         data = {
             "items": self.stash.to_list(),
             "equipment": {k: v for k, v in self.equipment.items() if v},
@@ -489,6 +540,8 @@ class Profile:
             "rig": self.rig.to_list(),
             "money": self.money,
         }
+        if self.equipment_durability:
+            data["equipment_durability"] = self.equipment_durability
         if self.hero_id:
             data["hero"] = self.hero_id
         temporary = None
@@ -499,14 +552,22 @@ class Profile:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             os.replace(temporary, STASH_PATH)
         except OSError:
-            if temporary and os.path.exists(temporary):
-                os.unlink(temporary)
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
             return False
         return True
 
     def equipped(self, key):
         name = self.equipment.get(key)
-        return make_item(name) if name else None
+        if not name:
+            return None
+        item = make_item(name)
+        if key in self.equipment_durability:
+            item["durability"] = self.equipment_durability[key]
+        return item
 
 
 # --------------------------------------------------------------------------- #
@@ -525,17 +586,26 @@ def save_stash(grid: Grid):
     profile.save()
 
 
-def add_to_stash(items):
-    """Переложить добычу в схрон (после успешной эвакуации)."""
-    profile = Profile()
-    profile.load()
+def add_to_stash(items, profile=None, overflow=None):
+    """Зачислить добычу и сохранить состояние экипировки одним действием."""
+    if profile is None:
+        profile = Profile()
+        profile.load()
     for item in items:
         if isinstance(item, dict):
             name = item["name"]
             count = item.get("count", 1)
         else:
             name, count = str(item), 1
-        for _ in range(count):
-            if profile.stash.add(name) is None:
+        if name == "Рубли":
+            profile.money += ITEM_DB[name][3] * count
+            continue
+        for i in range(count):
+            added = profile.stash.add(name)
+            if added is None:
+                if overflow is not None:
+                    overflow.append(count - i)
                 break
-    profile.save()
+            if isinstance(item, dict) and "durability" in item:
+                added["durability"] = item["durability"]
+    return profile.save()

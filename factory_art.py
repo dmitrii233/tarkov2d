@@ -1,6 +1,7 @@
 """Процедурные материалы, освещение и спрайты для Завода."""
 
 from functools import lru_cache
+import math
 import random
 
 import pygame
@@ -276,6 +277,8 @@ def build_lightmap(size, lamps, walls, props, glow):
 
 
 COAT_COLORS = {
+    "bear": (1.12, 1.17, .59),
+    "usec": (.58, 1.07, 1.47),
     "rust": (1.46, 0.86, 0.64),
     "slate": (0.74, 1.01, 1.24),
     "ochre": (1.38, 1.14, 0.72),
@@ -355,6 +358,16 @@ class ActorSprites:
                 if direction in (3, 4, 5)
                 else base[view]
             )
+        # В исходных ракурсах линия таза смещена до 10 пикселей от центра.
+        # Совмещаем её у верхней и нижней частей даже при боковом шаге.
+        self.hips = []
+        for poses in self.poses:
+            anchors = []
+            for frame in poses:
+                pixels = [x for y in range(38, 42) for x in range(80)
+                          if frame.get_at((x, y)).a > 100]
+                anchors.append(round(sum(pixels) / len(pixels)) if pixels else 40)
+            self.hips.append(anchors)
         body = actor_sheet("factory_actors.png").subsurface((384, 0, 128, 128))
         self.fallen = pygame.transform.smoothscale(body, (64, 64))
         if coat != "rust":
@@ -367,17 +380,26 @@ class ActorSprites:
             screen.blit(self.fallen, self.fallen.get_rect(center=center))
             return
         direction = entity.facing
-        cycle = 82 if getattr(entity, "sprinting", False) else 62
-        phase = 1 + int((entity.stride % cycle) * 4 / cycle) if entity.walking else 0
+        motion = entity.motion
+        phase = 1 + int(motion.phase * 4) if entity.walking else 0
         image = self.poses[direction][phase]
-        screen.blit(self.shadow, self.shadow.get_rect(center=(center[0], center[1] + 24)))
-        feet = (center[0], center[1] + 26)
-        if getattr(entity, "crouch", False):
-            image = pygame.transform.smoothscale(image, (80, 65))
+        leg_direction = motion.leg_direction if phase else direction
+        legs = self.poses[leg_direction][phase]
+        # Ноги следуют перемещению, плечи остаются развёрнуты по взгляду.
+        # Опорная ступня сохраняет высоту даже во время приседания.
+        lift = math.sin(motion.phase * math.tau) ** 2 if phase else 0
+        rise = round(lift * min(2, motion.speed / 100))
+        drop = round(10 * motion.stance) - rise
+        sway = round(math.cos(motion.phase * math.tau) * 1.2) if phase else 0
+        x, y = round(center[0]), round(center[1])
+        screen.blit(self.shadow, self.shadow.get_rect(center=(x, y + 24)))
+        lower = legs.subsurface((0, 39, 80, 27))
+        upper = image.subsurface((0, 0, 80, 41))
+        if drop:
+            lower = pygame.transform.smoothscale(lower, (80, 27 - drop))
         if getattr(entity, "hit_flash", 0) > 0:
-            image = image.copy()
-            image.fill((65, 49, 39), special_flags=pygame.BLEND_RGB_ADD)
-        screen.blit(
-            image,
-            image.get_rect(midbottom=(feet[0], feet[1] + round(image.get_height() * 14 / 80))),
-        )
+            upper, lower = upper.copy(), lower.copy()
+            for part in (upper, lower):
+                part.fill((65, 49, 39), special_flags=pygame.BLEND_RGB_ADD)
+        screen.blit(lower, (x - self.hips[leg_direction][phase], y - 1 + drop))
+        screen.blit(upper, (x - self.hips[direction][phase] + sway, y - 40 + drop))

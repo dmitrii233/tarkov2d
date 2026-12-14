@@ -10,9 +10,11 @@
     ЛКМ            — огонь
     R              — перезарядка
     E              — обыскать контейнер или перейти по лестнице
-    Shift          — бег (тратит выносливость)
+    Shift          — тихий шаг
+    Пробел         — бег (тратит выносливость)
     Ctrl           — присесть
-    TAB            — инвентарь
+    TAB            — инвентарь, ПКМ по медикаменту — применить
+    1–6            — лечение, Backspace — отмена
     Esc            — пауза
 """
 
@@ -24,9 +26,15 @@ import random
 import pygame
 
 import factory_art
+from movement import Motion
+from factions import BEAR, COMPANIES, PMC, PMC_PATROLS, SCAV, USEC, scav_kit
+from tagilla import Tagilla, TagillaArt
+from perception import Fog, Sounds
 from factory_layout import ENTRY, GRID_SIZE, LEVEL_NAMES, PLANS, STAIRS
 import inventory
-from characters import HEROES, SCAV_LOOKS, raid_names
+import treatment
+import trading
+from characters import SCAV_LOOKS, raid_names
 
 # --------------------------------------------------------------------------- #
 #  Константы мира
@@ -35,6 +43,15 @@ TILE = 32
 GW, GH = GRID_SIZE
 WW, WH = GW * TILE, GH * TILE
 FPS = 60
+
+# Игровой баланс: зона, вес при выборе, множитель, слот защиты.
+HIT_ZONES = {
+    "Корпус": (55, 1.0, "armor"),
+    "Рука": (15, .8, None),
+    "Нога": (20, .9, None),
+    "Голова": (10, 1.35, "helmet"),
+}
+SCAV_DAMAGE = (15, 23)
 
 C_WALL = (33, 33, 31)
 C_WALL_FACE = (47, 47, 43)
@@ -53,7 +70,7 @@ LOOT_TABLE = {
     "crate": ["Патроны 5.45x39", "Бинт", "Скотч", "Гайка", "Спички", "Сухари", "Рубли"],
     "safe": ["Рубли", "Доллары", "Золотая цепочка", "Ключ от офиса", "Патроны 9x19"],
     "weapon": ["АК-74Н", "Магазин 5.45", "Приклад АК", "Глушитель"],
-    "med": ["Аптечка", "Бинт", "Обезболивающее", "Жгут"],
+    "med": list(treatment.MEDS),
 }
 
 LOOT_LABEL = {"crate": "ЯЩИК", "safe": "СЕЙФ", "weapon": "ОРУЖ.", "med": "МЕД."}
@@ -362,12 +379,13 @@ class Player:
     def __init__(self, x, y, rows=4, weapon=None, rig_dims=None):
         self.x = float(x)
         self.y = float(y)
-        self.stride = 0.0
+        self.motion = Motion()
         self.walking = False
         self.draw_angle = 0.0
         self.facing = 0
         self.r = 11.0
         self.angle = 0.0
+        self.condition = treatment.Condition()
         self.health = 100.0
         self.max_health = 100.0
         self.stamina = 100.0
@@ -385,15 +403,22 @@ class Player:
         self.moving = False
         self.sprinting = False
         self.crouch = False
+        self.quiet = False
 
 
 class Scav:
     def __init__(self, x, y, waypoints, name, look):
         self.name = name
+        self.faction = SCAV
+        self.side = SCAV
+        self.patrol_speed = 40
+        self.chase_speed = 95
+        self.equipment = {}
+        self.focus = None
         self.look = look
         self.x = float(x)
         self.y = float(y)
-        self.stride = 0.0
+        self.motion = Motion()
         self.walking = False
         self.draw_angle = 0.0
         self.facing = 0
@@ -410,7 +435,7 @@ class Scav:
         self.fire_timer = random.uniform(0.6, 1.6)
         self.alive = True
         self.hit_flash = 0.0
-        self.seen = False
+        self.listen = 0.0
         self.alerted = False
         self.reaction = 0.0
 
@@ -419,7 +444,20 @@ class Scav:
 #  Рейд
 # --------------------------------------------------------------------------- #
 class FactoryRaid:
-    def __init__(self):
+    role = PMC
+    side = BEAR
+    betrayed = False
+    scavs = ()
+
+    def __init__(self, role=PMC, side=BEAR):
+        if role not in (PMC, SCAV):
+            raise ValueError(role)
+        if role == PMC and side not in COMPANIES:
+            raise ValueError(side)
+        self.role = role
+        self.side = side
+        self.betrayed = False
+        self.kills_by_side = dict.fromkeys((*COMPANIES, SCAV), 0)
         pygame.init()
         pygame.display.set_caption("ЗАВОД — ESCAPE FROM TARKOV 2D")
         self.screen = pygame.display.set_mode((1280, 720), pygame.RESIZABLE)
@@ -437,21 +475,37 @@ class FactoryRaid:
         self.names = raid_names(population)
         self.looks = iter(random.sample(SCAV_LOOKS, population))
         self.scav_sprites = {}
+        self.boss = Tagilla(TILE)
+        self.boss_art = TagillaArt()
         self.floors = {}
+        self.sounds = Sounds()
         self._activate_floor("ground")
 
         # экипировка из схрона
         self.profile = inventory.Profile()
-        self.profile.load()
-        self.weapon_name = self.profile.equipment.get("weapon")
-        self.armor = self.profile.equipped("armor")
-        self.helmet = self.profile.equipped("helmet")
-        backpack = self.profile.equipment.get("backpack")
+        if role == SCAV:
+            self.profile.load(inventory.START_ITEMS, inventory.START_EQUIPMENT)
+        else:
+            self.profile.load()
+        self.kit = scav_kit() if role == SCAV else self.profile
+        self.weapon_name = self.kit.equipment.get("weapon")
+        self.armor = self.kit.equipped("armor")
+        self.helmet = self.kit.equipped("helmet")
+        if self.armor and not self.armor["durability"]:
+            self.armor = None
+        if self.helmet and not self.helmet["durability"]:
+            self.helmet = None
+        backpack = self.kit.equipment.get("backpack")
         rows = 4 + (1 if backpack else 0)
 
         self.player = Player(*self.map.spawn_px, rows=rows,
                              weapon=self.weapon_name,
-                             rig_dims=self.profile.rig_dims())
+                             rig_dims=self.kit.rig_dims())
+        if role == SCAV:
+            self.player.pockets.load(self.kit.pockets.to_list())
+            self.player.reserve = random.choice((15, 30, 45))
+        else:
+            treatment.pack(self.profile, self.player)
         self.cam_x = 0.0
         self.cam_y = 0.0
         self.tracers = []
@@ -476,10 +530,14 @@ class FactoryRaid:
         self.drag_off = (0, 0)
         self.drag_owner = None
 
-        hero = HEROES[self.profile.hero_id or "grach"]
-        self.player_sprites = factory_art.ActorSprites(
-            coat=hero.coat, armed=bool(self.weapon_name), pack=bool(backpack),
-            headwear="helmet" if self.helmet else "cap", scarf=self.profile.hero_id == "kremen")
+        if role == SCAV:
+            self.player_sprites = factory_art.ActorSprites(
+                coat=random.choice(("rust", "ochre", "pine")), pack=bool(backpack), headwear="cap")
+            self.toast("ДИКИЙ  •  НЕ ТРОГАЙ СВОИХ  •  ЧВК ВРАЖДЕБНЫ", 5)
+        else:
+            self.player_sprites = factory_art.ActorSprites(
+                coat=COMPANIES[self.side].coat, armed=bool(self.weapon_name), pack=bool(backpack),
+                headwear="helmet" if self.helmet else "cap", scarf=self.profile.hero_id == "kremen")
         self._light_cache = {}
         self._layout_inventory()
 
@@ -489,19 +547,47 @@ class FactoryRaid:
     def _activate_floor(self, level):
         if level not in self.floors:
             layout = FactoryMap(level)
+            layout.fog = Fog(layout.grid, TILE)
             lower = self.floors["ground"][1] if level in ("mezzanine", "gantry") else None
             world = layout.build_surface(lower)
             scavs = []
             for tx, ty in PLANS[level].patrols:
                 x, y = (tx + 0.5) * TILE, (ty + 0.5) * TILE
-                look = next(self.looks)
-                coat, headwear, pack = look
-                self.scav_sprites[look] = factory_art.ActorSprites(coat=coat, headwear=headwear, pack=pack)
-                scavs.append(Scav(x, y, layout.patrol_points(x, y), next(self.names), look))
+                kit = scav_kit()
+                coat, headwear, _ = next(self.looks)
+                look = (coat, "cap" if headwear == "helmet" else headwear,
+                        bool(kit.equipment["backpack"]))
+                actor = Scav(x, y, layout.patrol_points(x, y), next(self.names), look)
+                actor.equipment = kit.equipment
+                if kit.equipped("armor"):
+                    actor.hp = actor.max_hp = 60 + kit.equipment_durability["armor"]
+                scavs.append(actor)
+            for tx, ty, side, name in PMC_PATROLS[level]:
+                x, y = (tx + .5) * TILE, (ty + .5) * TILE
+                company = COMPANIES[side]
+                slot = inventory.category_of(company.accessory)
+                look = (company.coat, "helmet" if slot == "helmet" else "goggles", side == BEAR)
+                actor = Scav(x, y, layout.patrol_points(x, y), name, look)
+                actor.faction, actor.side = PMC, side
+                actor.equipment = {"armor": company.armor, slot: company.accessory}
+                if side == BEAR:
+                    actor.equipment["backpack"] = "Рюкзак «Беркут»"
+                actor.hp = actor.max_hp = 60 + inventory.ARMOR_DB[company.armor][1]
+                actor.patrol_speed, actor.chase_speed = company.patrol_speed, company.chase_speed
+                scavs.append(actor)
+            for actor in scavs:
+                if actor.look not in self.scav_sprites:
+                    coat, headwear, pack = actor.look
+                    self.scav_sprites[actor.look] = factory_art.ActorSprites(
+                        coat=coat, headwear=headwear, pack=pack)
+            if level == "ground":
+                scavs.append(self.boss)
             lights = factory_art.build_lightmap((WW, WH), layout.lamps, layout.wall_edges,
                                                 layout.props, self.light_sprite)
             self.floors[level] = layout, world, layout.build_minimap(), scavs, lights
         self.map, self.world, self.minimap, self.scavs, self.lamp_shadows = self.floors[level]
+        self.fog = self.map.fog
+        self.sounds.cues.clear()
 
     def current_stair(self):
         for destination, landings in self.map.stairs.items():
@@ -541,20 +627,6 @@ class FactoryRaid:
                     if (x - cx) ** 2 + (y - cy) ** 2 < r * r:
                         return True
         return False
-
-    def move_entity(self, ent, dx, dy):
-        old_x, old_y = ent.x, ent.y
-        nx = ent.x + dx
-        if not self.collides(nx, ent.y, ent.r):
-            ent.x = nx
-        ny = ent.y + dy
-        if not self.collides(ent.x, ny, ent.r):
-            ent.y = ny
-        dx, dy = ent.x-old_x, ent.y-old_y
-        distance = math.hypot(dx, dy)
-        ent.walking = distance > 0.01
-        backwards = dx*math.cos(ent.angle) + dy*math.sin(ent.angle) < -distance*0.35
-        ent.stride += -distance if backwards else distance
 
     def raycast(self, start, angle, max_d, targets):
         """Возвращает (точка, цель, попал_в_стену)."""
@@ -627,16 +699,38 @@ class FactoryRaid:
         })
         self.shake = max(self.shake, 2.4)
         if hit is not None:
-            dmg = random.randint(24, 34)
+            if not self.hostile(hit):
+                self.betrayed = True
+                group = "ДИКИЕ" if self.role == SCAV else self.side
+                self.toast(f"ВЫ РАНИЛИ СВОЕГО  •  {group} ВРАЖДЕБНЫ ДО КОНЦА РЕЙДА", 5)
+            dmg = random.randint(17, 24) if self.weapon_name == "ПП «Шмель»" else random.randint(24, 34)
             hit.hp -= dmg
             hit.hit_flash = 0.12
             self.add_blood(hit.x, hit.y)
             if hit.hp <= 0:
                 hit.alive = False
-                self.kills += 1
-                self.toast("УСТРАНЁН: " + hit.name, 2.0)
+                if hit is self.boss:
+                    self.toast("ТАГИЛЛА ПОВЕРЖЕН  •  ЗАБЕРИТЕ ЖЕТОН", 4.0)
+                else:
+                    self.kills += 1
+                    self.kills_by_side[hit.side] += 1
+                    self.toast("УСТРАНЁН: " + hit.name, 2.0)
+
+    def trophy_nearby(self):
+        b, p = self.boss, self.player
+        return (not b.alive and not b.looted and b in self.scavs
+                and math.hypot(p.x - b.x, p.y - b.y) < 52
+                and self.fog.visible(p, b.x, b.y))
 
     def player_interact(self):
+        if self.trophy_nearby():
+            for grid in self._carry_grids():
+                if grid and grid.add(inventory.BOSS_TROPHY) is not None:
+                    self.boss.looted = True
+                    self.toast("ЖЕТОН ТАГИЛЛЫ  •  ДОСТАВЬТЕ НА ВЫХОД")
+                    return
+            self.toast("НЕТ МЕСТА ДЛЯ ЖЕТОНА")
+            return
         destination = self.current_stair()
         if destination:
             self._activate_floor(destination)
@@ -682,45 +776,72 @@ class FactoryRaid:
     # -------------------------------------------------------------- #
     #  Дикие
     # -------------------------------------------------------------- #
-    def apply_armor(self, dmg):
-        """Снижает урон бронёй/шлемом и изнашивает их."""
-        reduction = 0.0
-        if self.armor is not None:
-            reduction += self.armor.get("reduction", 0.0)
-        if self.helmet is not None:
-            reduction += self.helmet.get("reduction", 0.0)
-        reduction = min(0.6, reduction)
-        final = max(1, int(round(dmg * (1.0 - reduction))))
-        if self.armor is not None and random.random() < 0.7:
-            self.armor["durability"] = max(
-                0, self.armor["durability"] - max(1, int(dmg * 0.5)))
-            if self.armor["durability"] <= 0:
-                self.armor = None
-                self.toast("БРОНЯ ПРОБИТА", 2.4)
-        if self.helmet is not None and random.random() < 0.4:
-            self.helmet["durability"] = max(
-                0, self.helmet["durability"] - max(1, int(dmg * 0.4)))
-            if self.helmet["durability"] <= 0:
-                self.helmet = None
-                self.toast("ШЛЕМ ПРОБИТ", 2.4)
-        return final
+    def apply_armor(self, damage, slot):
+        gear = getattr(self, slot) if slot else None
+        if not gear or gear["durability"] <= 0:
+            return damage
+        integrity = gear["durability"] / gear["max_durability"]
+        blocked = round(damage * gear["reduction"] * math.sqrt(integrity))
+        gear["durability"] = max(0, gear["durability"] - max(1, round(damage * .3)))
+        if not gear["durability"]:
+            setattr(self, slot, None)
+            self.toast("БРОНЯ РАЗРУШЕНА" if slot == "armor" else "ШЛЕМ РАЗРУШЕН", 2.4)
+        return max(1, damage - blocked)
 
-    def scav_shoot(self, s, dist):
+    def damage_player(self, base, zone):
         p = self.player
+        if not p.alive or self.state != "play" or base <= 0:
+            return
+        _, multiplier, slot = HIT_ZONES[zone]
+        raw = round(base * multiplier)
+        damage = self.apply_armor(raw, slot)
+        p.health = max(0, p.health - damage)
+        p.stamina = max(0, p.stamina - damage * .65)
+        p.motion.recovery = max(p.motion.recovery, .8)
+        condition = p.condition
+        condition.recent_hit = f"{zone}  −{damage} HP"
+        if raw > damage:
+            condition.recent_hit += f"  ·  защита {raw - damage}"
+        condition.hit_timer = 2.4
+        condition.injure(damage, random.random(), zone)
+        self.damage_flash = min(.45, .12 + damage * .009)
+        self.shake = max(self.shake, min(7, damage * .22))
+        self.add_blood(p.x, p.y)
+        if not p.health:
+            p.alive = False
+            condition.cancel()
+            self.end_raid("dead")
+        elif damage >= 20:
+            condition.stagger = .55
+            p.sprinting = False
+            if condition.pending:
+                condition.cancel()
+                self.toast("ЛЕЧЕНИЕ ПРЕРВАНО · ПРЕДМЕТ СОХРАНЁН")
+
+    @property
+    def team(self):
+        return self.side if self.role == PMC else SCAV
+
+    def hostile(self, actor):
+        return self.betrayed or actor.side != self.team
+
+    def scav_shoot(self, s, dist, p):
         ang = math.atan2(p.y - s.y, p.x - s.x)
         acc = 0.60 if dist < 200 else (0.35 if dist < 330 else 0.18)
         hit = random.random() < acc
         if hit:
-            dmg = random.randint(3, 9)
-            dmg = self.apply_armor(dmg)
-            p.health -= dmg
-            self.damage_flash = min(0.45, self.damage_flash + 0.25)
-            self.shake = max(self.shake, 5.0)
-            self.add_blood(p.x, p.y)
-            if p.health <= 0:
-                p.health = 0
-                p.alive = False
-                self.end_raid("dead")
+            zone = random.choices(tuple(HIT_ZONES), weights=[z[0] for z in HIT_ZONES.values()])[0]
+            damage = random.randint(*SCAV_DAMAGE)
+            if s.faction == PMC:
+                damage += 3
+            elif s.equipment.get("weapon") == "ПП «Шмель»":
+                damage -= 3
+            if p is self.player:
+                self.damage_player(damage, zone)
+            else:
+                p.hp = max(0, p.hp - damage)
+                p.hit_flash = .12
+                p.alive = p.hp > 0
             self.tracers.append({
                 "a": (s.x, s.y), "b": (p.x, p.y), "t": 0.06, "color": (255, 150, 110),
             })
@@ -730,58 +851,71 @@ class FactoryRaid:
             self.tracers.append({
                 "a": (s.x, s.y), "b": end, "t": 0.06, "color": (255, 170, 120),
             })
+        self.sounds.emit(self.player, s, self.fog, self.time, "echo")
         self.flashes.append({"x": s.x, "y": s.y, "r": 120, "t": 0.05})
 
     def update_scav(self, s, dt):
         if not s.alive:
             return
+        if isinstance(s, Tagilla):
+            s.update(self, dt)
+            return
         p = self.player
         s.hit_flash = max(0.0, s.hit_flash - dt)
         s.fire_timer -= dt
+        target = pygame.Vector2()
 
-        dist = math.hypot(p.x - s.x, p.y - s.y)
-        vision = 350.0
-        if p.crouch:
-            vision = 210.0
-        elif p.sprinting:
-            vision = 420.0
+        # Боты одной стороны не выбирают друг друга целью.
+        candidates = [other for other in self.scavs if isinstance(other, Scav)
+                      and other.alive and other.side != s.side]
+        if p.alive and self.hostile(s):
+            candidates.append(p)
+        opponent = None
+        dist = math.inf
+        for other in candidates:
+            d = math.hypot(other.x - s.x, other.y - s.y)
+            vision = 350
+            if other is p:
+                vision = 210 if p.crouch else 420 if p.sprinting else 350
+            if d >= min(dist, vision):
+                continue
+            angle = math.atan2(other.y - s.y, other.x - s.x)
+            diff = abs(math.remainder(angle - s.angle, math.tau))
+            if (diff < math.radians(72) or d < 140) and self.fog.clear(s, other.x, other.y):
+                opponent, dist = other, d
 
-        can_see = False
-        if p.alive and dist < vision:
-            ang = math.atan2(p.y - s.y, p.x - s.x)
-            diff = abs((ang - s.angle + math.pi) % math.tau - math.pi)
-            if diff < math.radians(72) or dist < 140:
-                _, _, wall = self.raycast((s.x, s.y), ang, dist - 6, [])
-                can_see = not wall
-
-        if can_see:
-            if not s.alerted:
+        if opponent is not None:
+            if s.focus is not opponent:
+                s.focus = opponent
                 s.alerted = True
                 s.reaction = random.uniform(0.65, 1.15)
                 s.fire_timer = max(s.fire_timer, 0.5)
-            s.seen = True
             s.state = "chase"
             s.lost = 0.0
-            s.angle = math.atan2(p.y - s.y, p.x - s.x)
+            s.angle = math.atan2(opponent.y - s.y, opponent.x - s.x)
             s.reaction = max(0.0, s.reaction - dt)
 
             if s.reaction <= 0:
                 if dist > 150:
-                    speed = 95.0
-                    self.move_entity(s, math.cos(s.angle) * speed * dt,
-                                     math.sin(s.angle) * speed * dt)
+                    target.from_polar((s.chase_speed, math.degrees(s.angle)))
                 if s.fire_timer <= 0 and dist < 480:
                     s.fire_timer = random.uniform(1.1, 2.0)
-                    self.scav_shoot(s, dist)
+                    self.scav_shoot(s, dist, opponent)
         else:
             if s.state == "chase":
                 s.lost += dt
                 if s.lost > 4.0:
                     s.state = "patrol"
                     s.alerted = False
-            if s.state == "patrol":
-                if not s.waypoints:
-                    return
+                    s.focus = None
+            s.listen = max(0, s.listen - dt)
+            if self.hostile(s) and p.motion.step and s.state == "patrol":
+                dist = math.hypot(p.x - s.x, p.y - s.y)
+                noise = 42 if p.quiet else 90 if p.crouch else 305 if p.sprinting else 170
+                if dist < noise and (self.fog.clear(p, s.x, s.y) or dist < noise * .48):
+                    s.listen = 1.2
+                    s.angle = math.atan2(p.y - s.y, p.x - s.x)
+            if s.state == "patrol" and not s.listen and s.waypoints:
                 tx, ty = s.waypoints[s.wp]
                 dx, dy = tx - s.x, ty - s.y
                 d = math.hypot(dx, dy)
@@ -789,9 +923,12 @@ class FactoryRaid:
                     s.wp = (s.wp + 1) % len(s.waypoints)
                 else:
                     s.angle = math.atan2(dy, dx)
-                    self.move_entity(s, dx / d * 40 * dt, dy / d * 40 * dt)
-                    if not s.walking:
-                        s.wp = (s.wp + 1) % len(s.waypoints)
+                    target = pygame.Vector2(dx, dy) * (s.patrol_speed / d)
+        s.motion.advance(s, target, dt, self.collides)
+        if s.motion.step:
+            self.sounds.emit(p, s, self.fog, self.time)
+        if s.state == "patrol" and target and not s.walking and not s.motion.velocity:
+            s.wp = (s.wp + 1) % len(s.waypoints)
 
     # -------------------------------------------------------------- #
     #  Логика
@@ -800,9 +937,36 @@ class FactoryRaid:
         if self.state != "play":
             return
         self.state = state
+        self.show_inventory = False
+        self.drag_item = None
         self.extract_progress = 0.0
         if state == "extracted":
-            inventory.add_to_stash(self.player.inventory.items)
+            for key, gear in (("armor", self.armor), ("helmet", self.helmet)):
+                if self.role == PMC and self.profile.equipment.get(key):
+                    self.profile.equipment_durability[key] = gear["durability"] if gear else 0
+            loot = [dict(item, count=count) for grid in self._carry_grids() if grid
+                    for item in grid.items if (count := treatment.loot_count(item)) > 0]
+            if self.role == SCAV:
+                for key, name in self.kit.equipment.items():
+                    if not name:
+                        continue
+                    gear = self.armor if key == "armor" else inventory.make_item(name)
+                    if gear:
+                        loot.append(gear)
+            self.loot_count = sum(item["count"] for item in loot)
+            # Жетон получает приоритет в схроне. Если и так нет места,
+            # зачисляем полную цену выкупа в той же записи профиля.
+            self.trophy_credit = 0
+            for item in loot:
+                if item["name"] == inventory.BOSS_TROPHY:
+                    if self.profile.stash.add(inventory.BOSS_TROPHY) is None:
+                        self.trophy_credit = trading.unit_price(item, False)
+                        self.profile.money += self.trophy_credit
+                    loot.remove(item)
+                    break
+            overflow = []
+            self.loot_saved = inventory.add_to_stash(loot, self.profile, overflow)
+            self.overflow_count = sum(overflow)
 
     def update_camera(self):
         vw, vh = self.screen.get_size()
@@ -822,6 +986,12 @@ class FactoryRaid:
 
         self._layout_inventory()
         p = self.player
+        message = p.condition.tick(p, dt, self._consume)
+        if not p.alive:
+            self.end_raid("dead")
+            return
+        if message:
+            self.toast(message)
         p.walking = False
         p.fire_timer = max(0.0, p.fire_timer - dt)
 
@@ -847,39 +1017,30 @@ class FactoryRaid:
             if keys[pygame.K_s] or keys[pygame.K_DOWN]:
                 dy += 1
 
-        p.crouch = bool(keys[pygame.K_LCTRL] or keys[pygame.K_RCTRL])
-        want_sprint = bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
-        p.moving = bool(dx or dy)
-
-        speed = 168.0
-        if p.crouch:
-            speed *= 0.55
-        p.sprinting = want_sprint and p.moving and p.stamina > 1 and not p.crouch
-        if p.sprinting:
-            speed *= 1.55
-            p.stamina = max(0.0, p.stamina - 26 * dt)
-        else:
-            p.stamina = min(100.0, p.stamina + 18 * dt)
-
-        if p.moving:
-            length = math.hypot(dx, dy)
-            dx /= length
-            dy /= length
-            self.move_entity(p, dx * speed * dt, dy * speed * dt)
-
-        # прицел
         mx, my = pygame.mouse.get_pos()
         wx, wy = mx + self.cam_x, my + self.cam_y
         p.angle = math.atan2(wy - p.y, wx - p.x)
+        # Пока у предметов нет массы, нагрузку оцениваем по занимаемым ячейкам.
+        occupied = sum(item["w"] * item["h"] for grid in self._carry_grids()
+                       if grid for item in grid.items)
+        load = min(1.0, occupied / 32)
+        p.motion.drive(p, (dx, dy), keys[pygame.K_SPACE],
+                       keys[pygame.K_LCTRL] or keys[pygame.K_RCTRL], dt, self.collides, load,
+                       quiet=keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
+        if p.motion.step:
+            self.sounds.emit(p, p, self.fog, self.time)
+        p.angle = math.atan2(wy - p.y, wx - p.x)
 
         # огонь
-        if p.alive and pygame.mouse.get_pressed()[0] and not self.show_inventory:
+        if p.alive and not p.condition.pending and pygame.mouse.get_pressed()[0] and not self.show_inventory:
             self.player_shoot()
 
         # дикие
         for s in self.scavs:
             s.walking = False
             self.update_scav(s, dt)
+            if not p.alive:
+                return
         for actor in (p, *self.scavs):
             delta = (actor.angle - actor.draw_angle + math.pi) % math.tau - math.pi
             turn = (22 if actor is p else 12) * dt
@@ -942,6 +1103,20 @@ class FactoryRaid:
     # -------------------------------------------------------------- #
     #  Ввод
     # -------------------------------------------------------------- #
+    def _consume(self, item):
+        return treatment.consume(self.profile, self._carry_grids(), item)
+
+    def _use_med(self, name, selected=None):
+        if self.drag_item or self.player.reload_timer > 0:
+            self.toast("Сначала завершите текущее действие")
+            return
+        if selected is None:
+            selected = next((item for grid in reversed(self._carry_grids()) if grid
+                             for item in grid.items if item["name"] == name), None)
+        error = self.player.condition.begin(self.player, selected)
+        if error:
+            self.toast(name + " · " + error)
+
     def events(self):
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -951,11 +1126,16 @@ class FactoryRaid:
                 self.screen = pygame.display.set_mode(
                     (max(960, event.w), max(600, event.h)), pygame.RESIZABLE
                 )
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+                if self.show_inventory and self.state == "play":
+                    item, _, _ = inventory.begin_drag_in(self._carry_grids(), event.pos)
+                    if item:
+                        self._use_med(item["name"], item)
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 if self.show_inventory and self.state == "play":
                     item, off, grid = inventory.begin_drag_in(
                         self._carry_grids(), event.pos)
-                    if item is not None:
+                    if item is not None and item is not self.player.condition.pending:
                         self.drag_item = item
                         self.drag_off = off
                         self.drag_owner = grid
@@ -973,13 +1153,19 @@ class FactoryRaid:
                         self.state = "play"
                 elif event.key == pygame.K_F11:
                     pygame.display.toggle_fullscreen()
+                elif self.state == "play" and pygame.K_1 <= event.key <= pygame.K_6:
+                    self._use_med(treatment.KEYS[event.key - pygame.K_1])
+                elif self.state == "play" and event.key == pygame.K_BACKSPACE:
+                    if self.player.condition.pending:
+                        self.player.condition.cancel()
+                        self.toast("Лечение отменено")
                 elif event.key == pygame.K_r:
-                    if self.state == "play":
+                    if self.state == "play" and not self.player.condition.pending:
                         self.start_reload()
                 elif event.key == pygame.K_e:
-                    if self.state == "play":
+                    if self.state == "play" and not self.player.condition.pending:
                         self.player_interact()
-                elif event.key == pygame.K_TAB:
+                elif event.key == pygame.K_TAB and self.state == "play":
                     self.show_inventory = not self.show_inventory
                     self.drag_item = None
                 elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
@@ -1005,15 +1191,11 @@ class FactoryRaid:
         cam_x = int(self.cam_x + shake_x)
         cam_y = int(self.cam_y + shake_y)
 
-        if vw >= WW or vh >= WH:
+        cam_x = max(0, min(WW - vw, cam_x)) if vw < WW else int(self.cam_x)
+        cam_y = max(0, min(WH - vh, cam_y)) if vh < WH else int(self.cam_y)
+        if vw > WW or vh > WH:
             screen.fill((6, 6, 6))
-            screen.blit(self.world, (0, 0))
-            self._draw_offset = (0, 0)
-            return
-
-        cam_x = max(0, min(WW - vw, cam_x))
-        cam_y = max(0, min(WH - vh, cam_y))
-        screen.blit(self.world, (0, 0), pygame.Rect(cam_x, cam_y, vw, vh))
+        screen.blit(self.world, (-cam_x, -cam_y))
         self._draw_offset = (-cam_x, -cam_y)
 
     def _sx(self, x):
@@ -1075,9 +1257,14 @@ class FactoryRaid:
 
     def draw_scavs(self):
         for s in self.scavs:
+            if not self.fog.visible(self.player, s.x, s.y):
+                continue
             x, y = self._sx(s.x), self._sy(s.y)
             if not (-40 < x < self.screen.get_width() + 40 and
                     -40 < y < self.screen.get_height() + 40):
+                continue
+            if s is self.boss:
+                self.boss_art.draw(self.screen, s, (x, y))
                 continue
             self.scav_sprites[s.look].draw(self.screen, s, (x, y))
             if not s.alive:
@@ -1087,7 +1274,10 @@ class FactoryRaid:
                 pygame.draw.rect(self.screen, (30, 30, 28), bar)
                 w = int(28 * max(0, s.hp / s.max_hp))
                 pygame.draw.rect(self.screen, C_RED, (bar.x, bar.y, w, 4))
-            label = self.f_small_bold.render(s.name, True, (221, 179, 145))
+            tint = COMPANIES[s.side].color if s.faction == PMC else (221, 179, 145)
+            if not self.hostile(s):
+                tint = C_GREEN
+            label = self.f_small_bold.render(f"{s.side} · {s.name}", True, tint)
             caption = label.get_rect(midtop=(x, y + 27))
             panel(self.screen, caption.inflate(8, 2), 145)
             self.screen.blit(label, caption)
@@ -1101,10 +1291,14 @@ class FactoryRaid:
 
     def draw_effects(self):
         for t in self.tracers:
+            if not self.fog.visible(self.player, *t["a"]):
+                continue
             pygame.draw.line(self.screen, t["color"],
                              (self._sx(t["a"][0]), self._sy(t["a"][1])),
                              (self._sx(t["b"][0]), self._sy(t["b"][1])), 2)
         for part in self.particles:
+            if not self.fog.visible(self.player, part["x"], part["y"]):
+                continue
             pygame.draw.circle(self.screen, part["color"],
                                (int(self._sx(part["x"])), int(self._sy(part["y"]))),
                                part["r"])
@@ -1121,7 +1315,8 @@ class FactoryRaid:
         if p.alive:
             lights.append((p.x, p.y, 250))
         for f in self.flashes:
-            lights.append((f["x"], f["y"], f["r"]))
+            if self.fog.visible(p, f["x"], f["y"]):
+                lights.append((f["x"], f["y"], f["r"]))
 
         for lx, ly, lr in lights:
             sprite = self._light(lr)
@@ -1139,7 +1334,7 @@ class FactoryRaid:
 
         # ---- верх: локация и таймер -----------------------------------
         panel(screen, pygame.Rect(24, 20, 210, 62), 140)
-        loc = render_spaced(self.f_small_bold, "ЗАВОД", C_ACCENT_HI, 2)
+        loc = render_spaced(self.f_small_bold, "ЗАВОД  /  " + self.team.upper(), C_ACCENT_HI, 1)
         screen.blit(loc, (36, 30))
         sub = self.f_tiny.render(LEVEL_NAMES[self.map.level], True, C_FAINT)
         screen.blit(sub, (36, 52))
@@ -1163,7 +1358,9 @@ class FactoryRaid:
                          (timer_rect.x + 8, timer_rect.bottom - 7, w, 3))
 
         # ---- миникарта ------------------------------------------------
-        mm = self.minimap
+        mm = self.minimap.copy()
+        mm.blit(pygame.transform.scale(self.fog.light, mm.get_size()), (0, 0),
+                special_flags=pygame.BLEND_RGB_MULT)
         mm_rect = pygame.Rect(vw - 24 - mm.get_width() - 10,
                               20, mm.get_width() + 10, mm.get_height() + 10)
         panel(screen, mm_rect, 150)
@@ -1171,8 +1368,8 @@ class FactoryRaid:
         # отметки
         scale = 2
         for s in self.scavs:
-            if s.alive:
-                col = (200, 90, 74) if s.seen else (120, 76, 64)
+            if s.alive and self.fog.visible(p, s.x, s.y):
+                col = (200, 90, 74) if self.hostile(s) else C_GREEN
                 px = mm_rect.x + 5 + int(s.x / TILE * scale)
                 py = mm_rect.y + 5 + int(s.y / TILE * scale)
                 pygame.draw.circle(screen, col, (px, py), 2)
@@ -1185,6 +1382,24 @@ class FactoryRaid:
             px = mm_rect.x + 5 + int(p.x / TILE * scale)
             py = mm_rect.y + 5 + int(p.y / TILE * scale)
             pygame.draw.circle(screen, C_ACCENT_HI, (px, py), 3)
+
+        b = self.boss
+        if b in self.scavs and b.alive and self.fog.visible(p, b.x, b.y):
+            card = pygame.Rect(vw // 2 - 155, 84, 310, 72)
+            panel(screen, card, 223)
+            screen.blit(self.boss_art.portrait, (card.x + 6, card.y + 6))
+            title = self.f_small_bold.render("ТАГИЛЛА", True, C_ACCENT_HI)
+            screen.blit(title, (card.x + 78, card.y + 9))
+            hp = self.f_tiny.render(f"{b.hp} / {b.max_hp}", True, C_TEXT)
+            screen.blit(hp, (card.right - 12 - hp.get_width(), card.y + 11))
+            draw_bar(screen, pygame.Rect(card.x + 78, card.y + 31, 220, 7),
+                     b.hp, b.max_hp, C_RED)
+            phase = "ЯРОСТЬ" if b.furious else "БОСС ЗАВОДА"
+            if b.shotgun:
+                phase += "  /  ДРОБОВИК"
+            elif b.windup:
+                phase += "  /  ЗАМАХ"
+            screen.blit(self.f_tiny.render(phase, True, (244, 145, 96)), (card.x + 78, card.y + 46))
 
         # ---- здоровье / выносливость ---------------------------------
         hp_rect = pygame.Rect(24, vh - 92, 262, 68)
@@ -1203,8 +1418,12 @@ class FactoryRaid:
                         (hp_rect.right - 12 - armor_text.get_width(), hp_rect.y + 8))
         draw_bar(screen, pygame.Rect(36, hp_rect.y + 24, 238, 12),
                  p.health, p.max_health, C_RED)
-        hp_text = self.f_tiny.render(f"HP {int(p.health)}/{int(p.max_health)}", True, C_TEXT)
+        hp_text = self.f_tiny.render(f"HP {math.ceil(p.health)}/{int(p.max_health)}", True, C_TEXT)
         screen.blit(hp_text, (36, hp_rect.y + 40))
+        mode = ("ОШЕЛОМЛЕНИЕ" if p.condition.stagger else "ТИХИЙ ШАГ" if p.quiet else "ПРИСЕД" if p.crouch else
+                "БЕГ" if p.sprinting else "ХОДЬБА" if p.moving else "ПОКОЙ")
+        status = self.f_tiny.render(mode, True, C_GREEN if p.quiet else C_ACCENT_HI)
+        screen.blit(status, (hp_rect.right - 12 - status.get_width(), hp_rect.y + 39))
         draw_bar(screen, pygame.Rect(36, hp_rect.y + 52, 238, 5),
                  p.stamina, 100, C_STAMINA)
 
@@ -1235,8 +1454,25 @@ class FactoryRaid:
         res = self.f_med.render(f"/ {p.reserve}", True, C_DIM)
         screen.blit(res, (ammo_rect.x + 20 + ammo.get_width(), ammo_rect.y + 42))
 
-        # ---- подсказки / тосты ----------------------------------------
+        # Состояния остаются на экране до окончания эффекта.
         y = vh - 116
+        if p.condition.hit_timer:
+            panel(screen, pygame.Rect(24, y - 2, 262, 21), 210)
+            hit = self.f_small_bold.render(p.condition.recent_hit, True, (247, 180, 136))
+            screen.blit(hit, (34, y))
+            y -= 23
+        for label in p.condition.labels():
+            color = C_GREEN if label.endswith(" с") else (245, 147, 113)
+            panel(screen, pygame.Rect(24, y - 2, 262, 21), 200)
+            screen.blit(self.f_small_bold.render(label, True, color), (34, y))
+            y -= 23
+        if p.condition.pending and not self.show_inventory and self.state == "play":
+            self._draw_treatment(vw // 2, vh - 90)
+        elif not self.show_inventory:
+            hint = self.f_tiny.render("1–6   ЛЕЧЕНИЕ     /     TAB   МЕДИКАМЕНТЫ", True, C_ACCENT_HI)
+            screen.blit(hint, hint.get_rect(center=(vw // 2, vh - 54)))
+
+        # ---- подсказки / тосты ----------------------------------------
         for toast in reversed(self.toasts):
             alpha = 255 if toast["t"] > 0.5 else int(255 * toast["t"] / 0.5)
             surf = render_spaced(self.f_small_bold, ">> " + toast["text"], C_ACCENT_HI, 1)
@@ -1246,10 +1482,14 @@ class FactoryRaid:
 
         # подсказка взаимодействия
         destination = self.current_stair()
-        if destination:
+        trophy = self.trophy_nearby()
+        if trophy:
+            prompt = self.f_small_bold.render("E — ЗАБРАТЬ ЖЕТОН ТАГИЛЛЫ", True, C_ACCENT_HI)
+            screen.blit(prompt, prompt.get_rect(center=(vw // 2, vh - 144)))
+        elif destination:
             prompt = self.f_small_bold.render("E — ПЕРЕЙТИ: " + LEVEL_NAMES[destination], True, C_ACCENT_HI)
             screen.blit(prompt, prompt.get_rect(center=(vw // 2, vh - 144)))
-        for c in (() if destination else self.map.loot):
+        for c in (() if destination or trophy else self.map.loot):
             if c["opened"]:
                 continue
             if math.hypot(c["rect"].centerx - p.x, c["rect"].centery - p.y) < 52:
@@ -1275,9 +1515,13 @@ class FactoryRaid:
         hint = render_spaced(
             self.f_tiny,
             "WASD ДВИЖЕНИЕ   ЛКМ ОГОНЬ   R ПЕРЕЗАРЯДКА   E ЛУТ / ЛЕСТНИЦА   "
-            "SHIFT БЕГ   CTRL ПРИСЕСТЬ   TAB ИНВЕНТАРЬ   ESC ПАУЗА",
+            "SHIFT ТИХО   ПРОБЕЛ БЕГ   CTRL ПРИСЕСТЬ   TAB ИНВЕНТАРЬ   ESC ПАУЗА",
             C_FAINT, 1)
-        screen.blit(hint, (vw // 2 - hint.get_width() // 2, vh - 26))
+        if hint.get_width() > vw - 32:
+            hint = self.f_tiny.render("WASD — движение    Shift — тихий шаг    Пробел — бег    "
+                                      "Ctrl — присесть    E — действие    Tab — инвентарь    Esc — пауза",
+                                      True, C_DIM)
+        screen.blit(hint, (vw // 2 - hint.get_width() // 2, vh - 21))
 
         # инвентарь
         if self.show_inventory:
@@ -1289,6 +1533,31 @@ class FactoryRaid:
             overlay.fill((150, 20, 16, int(110 * min(1.0, self.damage_flash / 0.35))))
             screen.blit(overlay, (0, 0))
 
+    def _draw_treatment(self, cx, y):
+        state = self.player.condition
+        name = state.pending["name"]
+        rect = pygame.Rect(cx - 162, y, 324, 54)
+        panel(self.screen, rect, 220)
+        text = self.f_small_bold.render(f"{name}   ·   {state.remaining:.1f} с", True, C_GREEN)
+        self.screen.blit(text, (rect.x + 10, y + 4))
+        hint = self.f_tiny.render("Backspace — отмена", True, C_TEXT)
+        self.screen.blit(hint, (rect.x + 10, y + 23))
+        draw_bar(self.screen, pygame.Rect(rect.x + 10, y + 41, 304, 5),
+                 1 - state.remaining / treatment.MEDS[name].duration, 1, C_GREEN)
+
+    def _draw_meds(self, x, y):
+        p = self.player
+        self.screen.blit(self.f_small_bold.render("ЛЕЧЕНИЕ", True, C_ACCENT_HI), (x, y))
+        for index, (name, med) in enumerate(treatment.MEDS.items(), 1):
+            count = sum(it["count"] for g in self._carry_grids() if g
+                        for it in g.items if it["name"] == name)
+            top = y + 27 + (index - 1) * 40
+            color = C_GREEN if count and p.condition.useful(p, name) else C_TEXT if count else C_DIM
+            label = self.f_small_bold.render(f"{index}   {name}   ×{count}", True, color)
+            self.screen.blit(label, (x, top))
+            description = self.f_tiny.render(f"{med.description}  ·  {med.duration:g} с", True, C_DIM)
+            self.screen.blit(description, (x, top + 18))
+
     def _carry_grids(self):
         p = self.player
         return [p.inventory, p.rig, p.pockets]
@@ -1296,7 +1565,7 @@ class FactoryRaid:
     def _layout_inventory(self):
         vw, vh = self.screen.get_size()
         p = self.player
-        self.inv_panel = pygame.Rect(vw // 2 - 330, vh // 2 - 190, 660, 380)
+        self.inv_panel = pygame.Rect(vw // 2 - 450, vh // 2 - 216, 900, 432)
         x, y = self.inv_panel.x, self.inv_panel.y
         cell = 24
 
@@ -1305,22 +1574,22 @@ class FactoryRaid:
             return pygame.Rect(x + sx, y + sy, sw * cell, sh * cell)
 
         self.eq_cells = {
-            "weapon": slot("weapon", 20, 56),
-            "helmet": slot("helmet", 20, 112),
-            "armor": slot("armor", 74, 112),
-            "glasses": slot("glasses", 20, 168),
-            "mask": slot("mask", 50, 168),
-            "rig": slot("rig", 20, 200),
-            "backpack": slot("backpack", 74, 200),
+            "weapon": slot("weapon", 20, 68),
+            "helmet": slot("helmet", 20, 134),
+            "armor": slot("armor", 88, 134),
+            "glasses": slot("glasses", 20, 200),
+            "mask": slot("mask", 88, 200),
+            "rig": slot("rig", 20, 242),
+            "backpack": slot("backpack", 88, 242),
         }
-        p.pockets.rect.topleft = (x + 180, y + 56)
+        p.pockets.rect.topleft = (x + 180, y + 68)
         self.pocket_rect = pygame.Rect(p.pockets.rect)
         if p.rig is not None:
-            p.rig.rect.topleft = (x + 180, y + 150)
+            p.rig.rect.topleft = (x + 180, y + 168)
             self.rig_rect = pygame.Rect(p.rig.rect)
         else:
-            self.rig_rect = pygame.Rect(x + 180, y + 150, 80, 80)
-        p.inventory.rect.topleft = (x + 300, y + 56)
+            self.rig_rect = pygame.Rect(x + 180, y + 168, 80, 80)
+        p.inventory.rect.topleft = (x + 318, y + 68)
 
     def draw_inventory(self):
         screen = self.screen
@@ -1328,7 +1597,7 @@ class FactoryRaid:
         p = self.player
         panel_rect = self.inv_panel
 
-        panel(screen, panel_rect, 228)
+        panel(screen, panel_rect, 252)
         title = render_spaced(self.f_med, "СНАРЯЖЕНИЕ", C_ACCENT_HI, 2)
         screen.blit(title, (panel_rect.x + 20, panel_rect.y + 14))
         pygame.draw.line(screen, C_ACCENT, (panel_rect.x + 20, panel_rect.y + 46),
@@ -1346,7 +1615,7 @@ class FactoryRaid:
             rect = self.eq_cells[key]
             pygame.draw.rect(screen, (26, 26, 22), rect)
             pygame.draw.rect(screen, (56, 56, 49), rect, 1)
-            name = self.profile.equipment.get(key)
+            name = self.kit.equipment.get(key)
             if name:
                 inventory.draw_item(screen, inventory.make_item(name),
                                     rect, self.f_tiny)
@@ -1371,6 +1640,7 @@ class FactoryRaid:
                             drag_item=self.drag_item, hover_item=hover,
                             label="РЮКЗАК")
 
+        self._draw_meds(panel_rect.x + 584, panel_rect.y + 56)
         # ---- информация ---------------------------------------------
         info_x = panel_rect.x + 20
         top = panel_rect.bottom - 96
@@ -1391,7 +1661,13 @@ class FactoryRaid:
                 "ПЕРЕТАСКИВАЙТЕ ПРЕДМЕТЫ МЕЖДУ КАРМАНАМИ, РАЗГРУЗКОЙ И РЮКЗАКОМ",
                 True, C_FAINT), (info_x, top + 20))
 
-        hint = self.f_tiny.render("TAB — ЗАКРЫТЬ", True, C_FAINT)
+        if p.condition.pending:
+            self._draw_treatment(panel_rect.right - 179, top)
+        status = "   /   ".join(p.condition.labels()) or "Нет травм"
+        self.screen.blit(self.f_small_bold.render(status, True, C_ACCENT_HI), (info_x, top + 42))
+        if self.toasts:
+            self.screen.blit(self.f_tiny.render(self.toasts[-1]["text"], True, C_TEXT), (info_x, top + 68))
+        hint = self.f_tiny.render("ПКМ или 1–6 — применить     TAB — закрыть", True, C_TEXT)
         screen.blit(hint, (panel_rect.right - 20 - hint.get_width(),
                            panel_rect.bottom - 20))
 
@@ -1413,6 +1689,8 @@ class FactoryRaid:
         overlay.fill((4, 4, 5, 200))
         screen.blit(overlay, (0, 0))
 
+        score = (f"Устранено   •   BEAR {self.kills_by_side[BEAR]}    "
+                 f"USEC {self.kills_by_side[USEC]}    Дикие {self.kills_by_side[SCAV]}")
         if self.state == "paused":
             title = "ПАУЗА"
             color = C_ACCENT_HI
@@ -1422,14 +1700,15 @@ class FactoryRaid:
                 "",
                 "WASD — движение      ЛКМ — огонь",
                 "R — перезарядка      E — обыскать",
-                "SHIFT — бег          CTRL — присесть",
-                "TAB — инвентарь",
+                "SHIFT — тихий шаг     ПРОБЕЛ — бег     CTRL — присесть",
+                "TAB — инвентарь     ПКМ или 1–6 — лечение",
+                "Backspace — отменить лечение",
             ]
         elif self.state == "dead":
             title = "ВЫ ПОГИБЛИ"
             color = C_RED
             lines = [
-                f"Устранено диких: {self.kills}",
+                score,
                 f"Собрано предметов: {self.player.inventory.item_count()}",
                 "",
                 "ENTER — В МЕНЮ",
@@ -1438,9 +1717,9 @@ class FactoryRaid:
             title = "РЕЙД ЗАВЕРШЁН"
             color = C_GREEN
             lines = [
-                f"Выход: {self.extract_name}",
-                f"Устранено диких: {self.kills}",
-                f"Собрано предметов: {self.player.inventory.item_count()}",
+                f"Выход: {self.extract_name}" if self.loot_saved else "Ошибка сохранения добычи",
+                score,
+                f"Собрано предметов: {self.loot_count}",
                 f"Время в рейде: {int(self.raid_total - self.raid_time)} сек.",
                 "",
                 "ENTER — В МЕНЮ",
@@ -1450,11 +1729,17 @@ class FactoryRaid:
             color = C_STAMINA
             lines = [
                 "СТАТУС: ПРОПАЛ БЕЗ ВЕСТИ",
-                f"Устранено диких: {self.kills}",
+                score,
                 "",
                 "ENTER — В МЕНЮ",
             ]
 
+        if self.state == "extracted" and self.loot_saved and self.overflow_count:
+            lines.insert(-2, f"Не поместилось в схрон: {self.overflow_count}")
+        if self.state == "extracted" and self.loot_saved and self.trophy_credit:
+            lines.insert(-2, "Схрон полон · Жетон продан за " + inventory.format_money(self.trophy_credit))
+        if self.state != "paused" and not self.boss.alive:
+            lines.insert(-2, "Босс завода · Тагилла повержен")
         head = render_spaced(self.f_big, title, color, 4)
         screen.blit(head, (vw // 2 - head.get_width() // 2, vh // 2 - 150))
         pygame.draw.line(screen, color, (vw // 2 - 160, vh // 2 - 100),
@@ -1467,6 +1752,7 @@ class FactoryRaid:
 
     # -------------------------------------------------------------- #
     def draw(self):
+        self.fog.update(self.player)
         self.draw_world()
         self.draw_extracts()
         self.draw_loot()
@@ -1474,6 +1760,9 @@ class FactoryRaid:
         self.draw_player()
         self.draw_effects()
         self.draw_darkness()
+        self.fog.draw(self.screen, self._draw_offset)
+        center = (self._sx(self.player.x), self._sy(self.player.y))
+        self.sounds.draw(self.screen, center, self.time, self.f_tiny)
         self.draw_hud()
         self.draw_overlay()
 
