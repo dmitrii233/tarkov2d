@@ -50,8 +50,8 @@ C_STAMINA = (196, 168, 84)
 C_PANEL = (16, 16, 14)
 
 LOOT_TABLE = {
-    "crate": ["Патроны 5.45x39", "Бинт", "Скотч", "Гайка", "Спички", "Сухари"],
-    "safe": ["Доллары", "Золотая цепочка", "Ключ от офиса", "Патроны 9x19"],
+    "crate": ["Патроны 5.45x39", "Бинт", "Скотч", "Гайка", "Спички", "Сухари", "Рубли"],
+    "safe": ["Рубли", "Доллары", "Золотая цепочка", "Ключ от офиса", "Патроны 9x19"],
     "weapon": ["АК-74Н", "Магазин 5.45", "Приклад АК", "Глушитель"],
     "med": ["Аптечка", "Бинт", "Обезболивающее", "Жгут"],
 }
@@ -359,7 +359,7 @@ class FactoryMap:
 #  Сущности
 # --------------------------------------------------------------------------- #
 class Player:
-    def __init__(self, x, y, rows=4, weapon=None):
+    def __init__(self, x, y, rows=4, weapon=None, rig_dims=None):
         self.x = float(x)
         self.y = float(y)
         self.stride = 0.0
@@ -379,6 +379,9 @@ class Player:
         self.fire_timer = 0.0
         self.alive = True
         self.inventory = inventory.Grid(6, rows, 40)
+        self.pockets = inventory.Grid(*inventory.POCKETS, cell=40)
+        self.rig = (inventory.Grid(rig_dims[0], rig_dims[1], 40)
+                    if rig_dims else None)
         self.moving = False
         self.sprinting = False
         self.crouch = False
@@ -446,7 +449,9 @@ class FactoryRaid:
         backpack = self.profile.equipment.get("backpack")
         rows = 4 + (1 if backpack else 0)
 
-        self.player = Player(*self.map.spawn_px, rows=rows, weapon=self.weapon_name)
+        self.player = Player(*self.map.spawn_px, rows=rows,
+                             weapon=self.weapon_name,
+                             rig_dims=self.profile.rig_dims())
         self.cam_x = 0.0
         self.cam_y = 0.0
         self.tracers = []
@@ -469,6 +474,7 @@ class FactoryRaid:
         self.show_inventory = False
         self.drag_item = None
         self.drag_off = (0, 0)
+        self.drag_owner = None
 
         hero = HEROES[self.profile.hero_id or "grach"]
         self.player_sprites = factory_art.ActorSprites(
@@ -655,17 +661,23 @@ class FactoryRaid:
             return
         best["opened"] = True
         items = random.sample(LOOT_TABLE[best["kind"]], k=random.randint(1, 2))
+        grids = [p.inventory, p.rig, p.pockets]
         taken = []
         missed = False
         for name in items:
-            if p.inventory.add(name) is not None:
+            placed = False
+            for grid in grids:
+                if grid is not None and grid.add(name) is not None:
+                    placed = True
+                    break
+            if placed:
                 taken.append(name)
             else:
                 missed = True
         if taken:
             self.toast("НАЙДЕНО: " + ", ".join(taken), 3.2)
         if missed:
-            self.toast("РЮКЗАК ПЕРЕПОЛНЕН", 2.2)
+            self.toast("НЕТ МЕСТА В СНАРЯЖЕНИИ", 2.2)
 
     # -------------------------------------------------------------- #
     #  Дикие
@@ -941,15 +953,18 @@ class FactoryRaid:
                 )
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 if self.show_inventory and self.state == "play":
-                    item, off = inventory.begin_drag(self.player.inventory, event.pos)
+                    item, off, grid = inventory.begin_drag_in(
+                        self._carry_grids(), event.pos)
                     if item is not None:
                         self.drag_item = item
                         self.drag_off = off
+                        self.drag_owner = grid
             elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                 if self.drag_item is not None:
-                    inventory.finish_drag(self.player.inventory, self.drag_item,
-                                          self.drag_off, event.pos)
+                    inventory.drop_in(self._carry_grids(), self.drag_owner,
+                                      self.drag_item, self.drag_off, event.pos)
                     self.drag_item = None
+                    self.drag_owner = None
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     if self.state == "play":
@@ -1274,67 +1289,117 @@ class FactoryRaid:
             overlay.fill((150, 20, 16, int(110 * min(1.0, self.damage_flash / 0.35))))
             screen.blit(overlay, (0, 0))
 
+    def _carry_grids(self):
+        p = self.player
+        return [p.inventory, p.rig, p.pockets]
+
     def _layout_inventory(self):
         vw, vh = self.screen.get_size()
-        self.inv_panel = pygame.Rect(vw // 2 - 320, vh // 2 - 150, 640, 300)
-        self.player.inventory.rect.topleft = (self.inv_panel.x + 24,
-                                              self.inv_panel.y + 64)
+        p = self.player
+        self.inv_panel = pygame.Rect(vw // 2 - 330, vh // 2 - 190, 660, 380)
+        x, y = self.inv_panel.x, self.inv_panel.y
+        cell = 24
+
+        def slot(key, sx, sy):
+            sw, sh = inventory.SLOT_SIZES[key]
+            return pygame.Rect(x + sx, y + sy, sw * cell, sh * cell)
+
+        self.eq_cells = {
+            "weapon": slot("weapon", 20, 56),
+            "helmet": slot("helmet", 20, 112),
+            "armor": slot("armor", 74, 112),
+            "glasses": slot("glasses", 20, 168),
+            "mask": slot("mask", 50, 168),
+            "rig": slot("rig", 20, 200),
+            "backpack": slot("backpack", 74, 200),
+        }
+        p.pockets.rect.topleft = (x + 180, y + 56)
+        self.pocket_rect = pygame.Rect(p.pockets.rect)
+        if p.rig is not None:
+            p.rig.rect.topleft = (x + 180, y + 150)
+            self.rig_rect = pygame.Rect(p.rig.rect)
+        else:
+            self.rig_rect = pygame.Rect(x + 180, y + 150, 80, 80)
+        p.inventory.rect.topleft = (x + 300, y + 56)
 
     def draw_inventory(self):
         screen = self.screen
         self._layout_inventory()
+        p = self.player
         panel_rect = self.inv_panel
-        grid = self.player.inventory
 
-        panel(screen, panel_rect, 220)
-        title = render_spaced(self.f_med, "ИНВЕНТАРЬ • РЮКЗАК", C_ACCENT_HI, 2)
+        panel(screen, panel_rect, 228)
+        title = render_spaced(self.f_med, "СНАРЯЖЕНИЕ", C_ACCENT_HI, 2)
         screen.blit(title, (panel_rect.x + 20, panel_rect.y + 14))
         pygame.draw.line(screen, C_ACCENT, (panel_rect.x + 20, panel_rect.y + 46),
                          (panel_rect.right - 20, panel_rect.y + 46), 1)
 
         mouse = pygame.mouse.get_pos()
-        hover = grid.item_at(mouse) if grid.rect.collidepoint(mouse) else None
-        inventory.draw_grid(screen, grid, self.f_tiny,
-                            drag_item=self.drag_item, hover_item=hover)
+        hover = None
+        for grid in self._carry_grids():
+            if grid is not None and grid.rect.collidepoint(mouse):
+                hover = grid.item_at(mouse)
+                break
 
-        info_x = grid.rect.right + 24
-        top = panel_rect.y + 60
-        screen.blit(self.f_tiny.render(f"ПРЕДМЕТОВ: {len(grid.items)}", True, C_DIM),
-                    (info_x, top))
-        total = f"{grid.total_value():,} ₽".replace(",", " ")
-        screen.blit(self.f_tiny.render("СУММА: " + total, True, C_ACCENT),
-                    (info_x, top + 18))
+        # ---- экипировка ---------------------------------------------
+        for key in inventory.SLOT_SIZES:
+            rect = self.eq_cells[key]
+            pygame.draw.rect(screen, (26, 26, 22), rect)
+            pygame.draw.rect(screen, (56, 56, 49), rect, 1)
+            name = self.profile.equipment.get(key)
+            if name:
+                inventory.draw_item(screen, inventory.make_item(name),
+                                    rect, self.f_tiny)
+            label = self.f_tiny.render(inventory.SLOT_LABELS[key], True, C_FAINT)
+            screen.blit(label, (rect.x, rect.y - 12))
 
-        if hover is not None:
-            name = self.f_small_bold.render(hover["name"], True, C_TEXT)
-            screen.blit(name, (info_x, top + 48))
-            size = self.f_tiny.render(f"РАЗМЕР: {hover['w']}x{hover['h']}", True, C_DIM)
-            screen.blit(size, (info_x, top + 70))
-            price = f"{hover['value']:,} ₽".replace(",", " ")
-            screen.blit(self.f_tiny.render("ЦЕНА: " + price, True, C_ACCENT_HI),
-                        (info_x, top + 86))
+        # ---- карманы, разгрузка, рюкзак -----------------------------
+        inventory.draw_grid(screen, p.pockets, self.f_tiny,
+                            drag_item=self.drag_item, hover_item=hover,
+                            label="КАРМАНЫ")
+        if p.rig is not None:
+            inventory.draw_grid(screen, p.rig, self.f_tiny,
+                                drag_item=self.drag_item, hover_item=hover,
+                                label="РАЗГРУЗКА")
         else:
-            screen.blit(self.f_tiny.render("НАВЕДИТЕ НА ПРЕДМЕТ", True, C_FAINT),
-                        (info_x, top + 52))
-            screen.blit(self.f_tiny.render("ИЛИ ПЕРЕТАЩИТЕ ЕГО", True, C_FAINT),
-                        (info_x, top + 68))
+            r = self.rig_rect
+            pygame.draw.rect(screen, (20, 20, 18), r)
+            pygame.draw.rect(screen, (56, 56, 49), r, 1)
+            screen.blit(self.f_tiny.render("НЕТ РАЗГРУЗКИ", True, C_FAINT),
+                        (r.x, r.y - 12))
+        inventory.draw_grid(screen, p.inventory, self.f_tiny,
+                            drag_item=self.drag_item, hover_item=hover,
+                            label="РЮКЗАК")
 
-        eq_y = top + 112
+        # ---- информация ---------------------------------------------
+        info_x = panel_rect.x + 20
+        top = panel_rect.bottom - 96
+        pygame.draw.line(screen, (56, 56, 49), (info_x, top - 8),
+                         (panel_rect.right - 20, top - 8), 1)
         screen.blit(self.f_tiny.render(
-            "ОРУЖИЕ: " + (self.weapon_name or "НЕТ"), True, C_DIM), (info_x, eq_y))
-        screen.blit(self.f_tiny.render(
-            f"ПАТРОНЫ: {self.player.mag} / {self.player.reserve}", True, C_DIM),
-            (info_x, eq_y + 16))
+            "ОРУЖИЕ: " + (self.weapon_name or "НЕТ") +
+            f"    ПАТРОНЫ: {p.mag} / {p.reserve}", True, C_DIM), (info_x, top))
+        if hover is not None:
+            screen.blit(self.f_small_bold.render(hover["name"], True, C_TEXT),
+                        (info_x, top + 18))
+            screen.blit(self.f_tiny.render(
+                f"РАЗМЕР: {hover['w']}x{hover['h']}    ЦЕНА: " +
+                inventory.format_money(hover["value"]), True, C_ACCENT_HI),
+                (info_x + 220, top + 20))
+        else:
+            screen.blit(self.f_tiny.render(
+                "ПЕРЕТАСКИВАЙТЕ ПРЕДМЕТЫ МЕЖДУ КАРМАНАМИ, РАЗГРУЗКОЙ И РЮКЗАКОМ",
+                True, C_FAINT), (info_x, top + 20))
 
-        hint = self.f_tiny.render(
-            "TAB — ЗАКРЫТЬ      ПЕРЕТАСКИВАЙТЕ ПРЕДМЕТЫ МЫШЬЮ", True, C_FAINT)
-        screen.blit(hint, (panel_rect.x + 20, panel_rect.bottom - 24))
+        hint = self.f_tiny.render("TAB — ЗАКРЫТЬ", True, C_FAINT)
+        screen.blit(hint, (panel_rect.right - 20 - hint.get_width(),
+                           panel_rect.bottom - 20))
 
         if self.drag_item is not None:
             mx, my = pygame.mouse.get_pos()
             inventory.draw_ghost(screen, self.drag_item,
                                  (mx - self.drag_off[0], my - self.drag_off[1]),
-                                 grid.cell, self.f_tiny)
+                                 40, self.f_tiny)
 
     # -------------------------------------------------------------- #
     #  Оверлеи

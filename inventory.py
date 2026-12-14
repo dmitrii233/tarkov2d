@@ -2,10 +2,11 @@
 Сеточный инвентарь, схрон и экипировка в стиле Escape from Tarkov.
 
 Предметы занимают ячейки (например, АК-74Н — 4x2). Поддерживаются:
-    • поиск свободного места и сортировка;
-    • перетаскивание мышью;
+    • поиск свободного места, стакинг и сортировка;
+    • перетаскивание мышью между сетками;
     • схрон (личный сейф) с сохранением в JSON;
-    • экипировка («кукла»): оружие, броня, шлем, рюкзак.
+    • «кукла»: шлем, бронежилет, очки, маска, разгрузка, рюкзак;
+    • карманы и внутренняя сетка разгрузки.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import pygame
 
 from characters import HEROES
 
-CELL = 42
+CELL = 40
 STASH_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stash.json")
 
 # name: (ширина, высота, цвет, цена, категория)
@@ -34,7 +35,8 @@ ITEM_DB = {
     "Жгут": (1, 1, (140, 120, 110), 1200, "med"),
     "Патроны 5.45x39": (1, 1, (126, 112, 70), 1200, "ammo"),
     "Патроны 9x19": (1, 1, (120, 108, 68), 900, "ammo"),
-    "Доллары": (1, 1, (110, 130, 92), 11500, "valuable"),
+    "Рубли": (1, 1, (120, 132, 96), 1000, "money"),
+    "Доллары": (1, 1, (110, 130, 92), 11500, "money"),
     "Золотая цепочка": (1, 1, (168, 140, 64), 24000, "valuable"),
     "Ключ от офиса": (1, 1, (176, 158, 92), 35000, "valuable"),
     "Скотч": (1, 1, (110, 100, 80), 2400, "junk"),
@@ -45,6 +47,13 @@ ITEM_DB = {
     "Броня 6Б13": (2, 2, (86, 96, 78), 42000, "armor"),
     "Броня «Заслон»": (2, 2, (78, 88, 74), 64000, "armor"),
     "Шлем 6Б47": (2, 2, (92, 92, 84), 26000, "helmet"),
+    "Шлем «Альфа»": (2, 2, (84, 86, 88), 38000, "helmet"),
+    "Очки «Тактика»": (1, 1, (86, 96, 104), 5200, "glasses"),
+    "Очки «Стрелок»": (1, 1, (78, 88, 96), 3400, "glasses"),
+    "Маска «Альфа»": (1, 1, (70, 74, 70), 9800, "mask"),
+    "Маска «Лиса»": (1, 1, (96, 86, 74), 6400, "mask"),
+    "Разгрузка «Смерч»": (2, 2, (92, 96, 76), 24000, "rig"),
+    "Разгрузка «Тарзан»": (2, 2, (84, 90, 72), 33000, "rig"),
     "Рюкзак «Беркут»": (3, 2, (98, 86, 60), 15000, "backpack"),
     "Рюкзак «Сумка»": (2, 2, (104, 92, 66), 6000, "backpack"),
 }
@@ -54,17 +63,34 @@ ARMOR_DB = {
     "Броня 6Б13": (3, 40, 0.35),
     "Броня «Заслон»": (4, 55, 0.45),
     "Шлем 6Б47": (2, 30, 0.15),
+    "Шлем «Альфа»": (3, 36, 0.22),
 }
 
-# слоты «куклы»: ключ, подпись, допустимые категории
-EQUIP_SLOTS = [
-    ("weapon", "ОРУЖИЕ", ("weapon",)),
-    ("armor", "БРОНЯ", ("armor",)),
-    ("helmet", "ШЛЕМ", ("helmet",)),
-    ("backpack", "РЮКЗАК", ("backpack",)),
-]
+# разгрузка: размер внутренней сетки (столбцы, строки)
+RIG_DB = {
+    "Разгрузка «Смерч»": (2, 3),
+    "Разгрузка «Тарзан»": (3, 3),
+}
+DEFAULT_RIG = (2, 3)
 
-SLOT_CELL = 32
+# карманы оперативника: 2x2 ячейки
+POCKETS = (2, 2)
+
+# слоты «куклы»: ключ, подпись, допустимые категории, размер в ячейках
+EQUIP_SLOTS = (
+    ("weapon", "ОРУЖИЕ", ("weapon",), (4, 2)),
+    ("armor", "БРОНЕЖИЛЕТ", ("armor",), (2, 2)),
+    ("helmet", "ШЛЕМ", ("helmet",), (2, 2)),
+    ("glasses", "ОЧКИ", ("glasses",), (1, 1)),
+    ("mask", "МАСКА", ("mask",), (1, 1)),
+    ("rig", "РАЗГРУЗКА", ("rig",), (2, 2)),
+    ("backpack", "РЮКЗАК", ("backpack",), (3, 2)),
+)
+SLOT_SIZES = {key: size for key, _, _, size in EQUIP_SLOTS}
+SLOT_LABELS = {key: label for key, label, _, _ in EQUIP_SLOTS}
+SLOT_CATEGORIES = {key: cats for key, _, cats, _ in EQUIP_SLOTS}
+
+SLOT_CELL = 28
 
 # категории, которые складываются в стопки
 STACKABLE = {"med", "ammo", "junk", "money"}
@@ -94,6 +120,10 @@ def item_info(name: str) -> dict:
     return make_item(name)
 
 
+def format_money(value: int) -> str:
+    return f"{int(value):,} ₽".replace(",", " ")
+
+
 # --------------------------------------------------------------------------- #
 #  Сетка
 # --------------------------------------------------------------------------- #
@@ -106,6 +136,16 @@ class Grid:
         self.rect = pygame.Rect(0, 0, cols * cell, rows * cell)
 
     # -------------------------------------------------------------- #
+    def resize(self, cols: int, rows: int):
+        self.cols = cols
+        self.rows = rows
+        self.rect.size = (cols * self.cell, rows * self.cell)
+        for item in list(self.items):
+            if not self.can_place(item, item["x"], item["y"], ignore=item):
+                spot = self.find_spot(item)
+                if spot is not None:
+                    item["x"], item["y"] = spot
+
     def item_rect(self, item: dict) -> pygame.Rect:
         return pygame.Rect(
             self.rect.x + item["x"] * self.cell,
@@ -259,6 +299,14 @@ def _paint_item(surface, item, rect, font, alpha):
     text.set_alpha(alpha)
     tmp.blit(text, (rect.w // 2 - text.get_width() // 2,
                     rect.h // 2 - text.get_height() // 2))
+
+    # количество в стопке
+    if item.get("count", 1) > 1:
+        cnt = font.render(f"x{item['count']}", True, (250, 240, 210))
+        cnt.set_alpha(alpha)
+        tmp.blit(cnt, (rect.w - cnt.get_width() - 3,
+                       rect.h - cnt.get_height() - 1))
+
     surface.blit(tmp, rect.topleft)
 
 
@@ -266,7 +314,8 @@ def draw_item(surface, item, rect, font, alpha=255):
     _paint_item(surface, item, rect, font, alpha)
 
 
-def draw_grid(surface, grid: Grid, font, drag_item=None, hover_item=None):
+def draw_grid(surface, grid: Grid, font, drag_item=None, hover_item=None,
+              label=None, dim=False):
     pygame.draw.rect(surface, (16, 16, 14), grid.rect)
     cell = grid.cell
     for j in range(grid.rows):
@@ -275,15 +324,19 @@ def draw_grid(surface, grid: Grid, font, drag_item=None, hover_item=None):
             pygame.draw.rect(surface, (30, 30, 27), r)
             pygame.draw.rect(surface, (47, 47, 42), r, 1)
 
-    for item in grid.items:
-        if item is drag_item:
-            continue
-        rect = grid.item_rect(item)
-        draw_item(surface, item, rect, font)
-        if item is hover_item:
-            pygame.draw.rect(surface, (214, 195, 152), rect, 1)
+    if not dim:
+        for item in grid.items:
+            if item is drag_item:
+                continue
+            rect = grid.item_rect(item)
+            draw_item(surface, item, rect, font)
+            if item is hover_item:
+                pygame.draw.rect(surface, (214, 195, 152), rect, 1)
 
     pygame.draw.rect(surface, (92, 88, 76), grid.rect, 2)
+    if label:
+        text = font.render(label, True, (124, 122, 113))
+        surface.blit(text, (grid.rect.x, grid.rect.y - 14))
 
 
 def draw_ghost(surface, item, topleft, cell, font):
@@ -310,15 +363,90 @@ def finish_drag(grid: Grid, item, offset, pos) -> bool:
     return grid.place(item, cx, cy, ignore=item)
 
 
+def begin_drag_in(grids, pos):
+    """Ищет предмет во всех сетках. Возвращает (предмет, смещение, сетка)."""
+    for grid in grids:
+        if grid is None:
+            continue
+        item = grid.item_at(pos)
+        if item is not None:
+            rect = grid.item_rect(item)
+            return item, (pos[0] - rect.x, pos[1] - rect.y), grid
+    return None, None, None
+
+
+def drop_in(grids, owner, item, offset, pos) -> bool:
+    """Переносит предмет в первую подходящую сетку из списка."""
+    top_x = pos[0] - offset[0]
+    top_y = pos[1] - offset[1]
+    for grid in grids:
+        if grid is None:
+            continue
+        cx = int(round((top_x - grid.rect.x) / grid.cell))
+        cy = int(round((top_y - grid.rect.y) / grid.cell))
+        if not (0 <= cx < grid.cols and 0 <= cy < grid.rows):
+            continue
+        if not grid.can_place(item, cx, cy, ignore=item):
+            continue
+        if owner is not grid:
+            owner.remove(item)
+        return grid.place(item, cx, cy, ignore=item)
+    return False
+
+
+def drop_centered(grid: Grid, item, pos) -> bool:
+    """Кладёт предмет в сетку так, чтобы он был под курсором по центру."""
+    cx = int(round((pos[0] - item["w"] * grid.cell / 2 - grid.rect.x) / grid.cell))
+    cy = int(round((pos[1] - item["h"] * grid.cell / 2 - grid.rect.y) / grid.cell))
+    return grid.place(item, cx, cy, ignore=item)
+
+
 # --------------------------------------------------------------------------- #
-#  Профиль: схрон + экипировка
+#  Профиль: схрон + экипировка + карманы + разгрузка
 # --------------------------------------------------------------------------- #
 class Profile:
-    def __init__(self, cols: int = 10, rows: int = 10):
-        self.hero_id = None
-        self.stash = Grid(cols, rows)
-        self.equipment = {key: None for key, _, _ in EQUIP_SLOTS}
+    START_MONEY = 350000
 
+    def __init__(self, cols: int = 10, rows: int = 10, cell: int = CELL):
+        self.hero_id = None
+        self.money = self.START_MONEY
+        self.stash = Grid(cols, rows, cell)
+        self.pockets = Grid(*POCKETS, cell=cell)
+        self.rig = Grid(*DEFAULT_RIG, cell=cell)
+        self.equipment = {key: None for key in SLOT_SIZES}
+
+    # -------------------------------------------------------------- #
+    def rig_dims(self):
+        name = self.equipment.get("rig")
+        return RIG_DB.get(name) if name else None
+
+    def set_rig(self, name):
+        self.equipment["rig"] = name
+        dims = RIG_DB.get(name, DEFAULT_RIG) if name else DEFAULT_RIG
+        self.rig.resize(*dims)
+        for item in list(self.rig.items):
+            if not self.rig.can_place(item, item["x"], item["y"], ignore=item):
+                spot = self.rig.find_spot(item)
+                if spot is not None:
+                    item["x"], item["y"] = spot
+                else:
+                    self.rig.remove(item)
+                    self.stash.add(item["name"])
+
+    def clear_rig(self) -> bool:
+        """Снять разгрузку: её содержимое уходит в схрон."""
+        moved = []
+        for item in list(self.rig.items):
+            if self.stash.add(item["name"]) is None:
+                for back in moved:  # откат
+                    self.rig.items.append(back)
+                return False
+            self.rig.remove(item)
+            moved.append(item)
+        self.equipment["rig"] = None
+        return True
+
+    # -------------------------------------------------------------- #
     def load(self, defaults_items=(), defaults_equipment=None):
         try:
             with open(STASH_PATH, "r", encoding="utf-8") as f:
@@ -328,9 +456,15 @@ class Profile:
 
         hero = data.get("hero")
         self.hero_id = hero if isinstance(hero, str) and hero in HEROES else None
+        try:
+            self.money = max(0, int(data.get("money", self.START_MONEY)))
+        except (TypeError, ValueError):
+            self.money = self.START_MONEY
         self.stash.load(data.get("items", []))
+        self.pockets.load(data.get("pockets", []))
+
         raw_eq = data.get("equipment") or {}
-        for key, _, cats in EQUIP_SLOTS:
+        for key, cats in SLOT_CATEGORIES.items():
             name = raw_eq.get(key)
             if name and category_of(name) in cats:
                 self.equipment[key] = name
@@ -344,10 +478,16 @@ class Profile:
             for name in defaults_items:
                 self.stash.add(name)
 
+        self.rig.resize(*(RIG_DB.get(self.equipment.get("rig")) or DEFAULT_RIG))
+        self.rig.load(data.get("rig", []))
+
     def save(self):
         data = {
             "items": self.stash.to_list(),
             "equipment": {k: v for k, v in self.equipment.items() if v},
+            "pockets": self.pockets.to_list(),
+            "rig": self.rig.to_list(),
+            "money": self.money,
         }
         if self.hero_id:
             data["hero"] = self.hero_id
